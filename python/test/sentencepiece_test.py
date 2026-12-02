@@ -137,6 +137,27 @@ class TestSentencepieceProcessor(unittest.TestCase):
       self.assertTrue(sp.LoadFromSerializedProto(model_proto))
       self.assertEqual(expected, sp.encode('Hello world.'))
 
+  def test_tuple_is_a_batch(self):
+    texts = ['Hello world.', 'This is a test']
+    for method in ('encode', 'encode_as_pieces', 'encode_as_ids'):
+      self.assertEqual(
+          getattr(self.sp_, method)(texts), getattr(self.sp_, method)(tuple(texts)))
+    self.assertEqual(
+        self.sp_.encode(texts, out_type=str, add_bos=True),
+        self.sp_.encode(tuple(texts), out_type=str, add_bos=True))
+    self.assertEqual(
+        self.sp_.nbest_encode(texts, nbest_size=2),
+        self.sp_.nbest_encode(tuple(texts), nbest_size=2))
+    self.assertEqual(
+        self.sp_.encode(['Hello'.encode()], out_type='offset_mapping'),
+        self.sp_.encode(('Hello'.encode(),), out_type='offset_mapping'))
+    normalizer = spm.SentencePieceNormalizer(
+        model_proto=self.sp_.serialized_model_proto())
+    self.assertEqual(
+        normalizer.normalize(['a  b', ' c']), normalizer.normalize(('a  b', ' c')))
+    self.assertEqual(
+        self.sp_.normalize(['a  b', ' c']), self.sp_.normalize(('a  b', ' c')))
+
   def test_normalizer_and_flatbuffer_bytes_like(self):
     proto = self.sp_.serialized_model_proto()
     expected = spm.SentencePieceNormalizer(model_proto=proto).normalize(' a  b ')
