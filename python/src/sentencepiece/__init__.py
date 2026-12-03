@@ -328,7 +328,9 @@ class SentencePieceProcessor:
         if num_threads is None or not isinstance(num_threads, int):
             raise TypeError('num_threads must be int')
 
-        is_batch = isinstance(input, list)
+        is_batch = isinstance(input, (list, tuple))
+        if is_batch and isinstance(input, tuple):
+            input = list(input)
 
         # Dispatch to C++ method
         methods = _ENCODE_DISPATCH.get(is_batch)
@@ -356,7 +358,7 @@ class SentencePieceProcessor:
             if return_bytes is None:
                 # Default to matching input type
                 return_bytes_val = isinstance(input, bytes) or bool(
-                    isinstance(input, list) and input and isinstance(input[0], bytes)
+                    isinstance(input, (list, tuple)) and input and isinstance(input[0], bytes)
                 )
             else:
                 return_bytes_val = return_bytes
@@ -445,7 +447,7 @@ class SentencePieceProcessor:
                     text, nbest_size, add_bos, add_eos, reverse)
                 return [np.frombuffer(buf, dtype=np.int32) for buf in raw_buffers]
 
-            if isinstance(input, list):
+            if isinstance(input, (list, tuple)):
                 return [_encode_np(n) for n in input]
             return _encode_np(input)
 
@@ -466,7 +468,7 @@ class SentencePieceProcessor:
                 return _to_nbest_spt(serialized)
             raise ValueError('unknown return_type={}'.format(return_type))
 
-        if isinstance(input, list):
+        if isinstance(input, (list, tuple)):
             return [_encode(n) for n in input]
         return _encode(input)
 
@@ -518,7 +520,7 @@ class SentencePieceProcessor:
                     text, chunk_len, num_threads, thread_pool, add_bos, add_eos, reverse)
                 return np.frombuffer(buf, dtype=np.int32)
 
-            if isinstance(input, list):
+            if isinstance(input, (list, tuple)):
                 return [_encode_np(n) for n in input]
             return _encode_np(input)
 
@@ -539,7 +541,7 @@ class SentencePieceProcessor:
                 return _to_spt(serialized)
             raise ValueError('unknown return_type={}'.format(return_type))
 
-        if isinstance(input, list):
+        if isinstance(input, (list, tuple)):
             return [_encode(n) for n in input]
         return _encode(input)
 
@@ -650,7 +652,7 @@ class SentencePieceProcessor:
         return self.Decode(input=input, return_type='proto', **kwargs)
 
     def Normalize(self, input, with_offsets=None):
-        if isinstance(input, list):
+        if isinstance(input, (list, tuple)):
             if with_offsets:
                 return [self._processor._NormalizeWithOffsets(x) for x in input]
             return [self._processor._Normalize(x) for x in input]
@@ -851,7 +853,7 @@ class SentencePieceNormalizer:
         return self._normalizer.serialized_normalizer_spec()
 
     def Normalize(self, input, with_offsets=None):
-        if isinstance(input, list):
+        if isinstance(input, (list, tuple)):
             if with_offsets:
                 return [self._normalizer._NormalizeWithOffsets(x) for x in input]
             return [self._normalizer._Normalize(x) for x in input]
