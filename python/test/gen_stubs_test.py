@@ -14,6 +14,8 @@
 
 """Tests for tools/gen_stubs.py."""
 
+import ast
+import inspect
 import os
 import sys
 import types
@@ -115,6 +117,63 @@ class GenStubsTest(unittest.TestCase):
     first, _ = gen_stubs.generate()
     second, _ = gen_stubs.generate()
     self.assertEqual(first, second)
+
+  def test_path_like_annotations(self):
+    """File-loading APIs accept path-like types and match runtime param names."""
+    tree = ast.parse(self.committed_stub)
+    classes = {
+        node.name: {
+            item.name: item
+            for item in node.body
+            if isinstance(item, ast.FunctionDef)
+        }
+        for node in tree.body
+        if isinstance(node, ast.ClassDef)
+    }
+    functions = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
+
+    def param_annotations(fn_node):
+      return {
+          arg.arg: ast.unparse(arg.annotation)
+          for arg in fn_node.args.args
+          if arg.annotation is not None
+      }
+
+    spp = classes["SentencePieceProcessor"]
+    self.assertEqual(
+        param_annotations(spp["__init__"])["model_file"],
+        "_StrOrBytesPath | None",
+    )
+    for name in ("Load", "load"):
+      self.assertEqual(
+          param_annotations(spp[name])["model_file"],
+          "_StrOrBytesPath | None",
+      )
+    runtime_param = next(
+        p for p in inspect.signature(self.spp.LoadFromFile).parameters
+        if p != "self"
+    )
+    for name in ("LoadFromFile", "load_from_file"):
+      ann = param_annotations(spp[name])
+      self.assertEqual(ann.get(runtime_param), "_StrOrBytesPath")
+    self.assertEqual(
+        param_annotations(spp["from_file"])["model_file"],
+        "_StrOrBytesPath",
+    )
+
+    norm = classes["SentencePieceNormalizer"]
+    norm_init = param_annotations(norm["__init__"])
+    self.assertEqual(norm_init["model_file"], "_StrOrBytesPath | None")
+    self.assertEqual(norm_init["rule_tsv"], "_StrOrBytesPath | None")
+
+    for name in ("ConvertToFlatbuffer", "convert_to_flatbuffer"):
+      fn_ann = param_annotations(functions[name])
+      self.assertEqual(fn_ann["model_file"], "_StrOrBytesPath | None")
+      self.assertEqual(fn_ann["output_file"], "_StrOrBytesPath | None")
 
 
 if __name__ == "__main__":
