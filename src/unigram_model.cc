@@ -147,9 +147,12 @@ void Lattice::SetSentence(absl::string_view sentence) {
   end_nodes_.resize(len + 1);
 
   constexpr size_t kReservedNodeSize = 16;
-  for (size_t i = 0; i <= len; ++i) {
-    begin_nodes_[i].reserve(kReservedNodeSize);
-    end_nodes_[i].reserve(kReservedNodeSize);
+  constexpr size_t kMaxPreReserveLen = 1024;
+  if (len <= kMaxPreReserveLen) {
+    for (size_t i = 0; i <= len; ++i) {
+      begin_nodes_[i].reserve(kReservedNodeSize);
+      end_nodes_[i].reserve(kReservedNodeSize);
+    }
   }
 
   Node* bos = NewNode();
@@ -592,7 +595,11 @@ std::vector<Lattice::Node*> Lattice::Sample(float inv_theta) {
     }
   }
 
-  std::reverse(results.begin(), results.end());
+  // Guard std::reverse on empty/single-element vectors against Clang/AFL++
+  // null-pointer decrement miscompiles in libc++ std::__reverse_impl.
+  if (results.size() > 1) {
+    std::reverse(results.begin(), results.end());
+  }
   return results;
 }
 

@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -310,6 +311,56 @@ TEST(SentencepieceProcessorTest, ParallelEncodeTestExtraOptions) {
                                &actual_ja_pieces));
     EXPECT_EQ(expected_ja_ids, actual_ja_ids);
     EXPECT_EQ(expected_ja_pieces, actual_ja_pieces);
+  }
+}
+
+TEST(SentencepieceProcessorTest, ParallelEncodeSmallChunkAndEdgeCases) {
+  const std::string test_model_file = filesystem::JoinPath(
+      ::testing::SrcDir(), "wagahaiwa_nekodearu_ja_bpe_byte_2000.model");
+  SentencePieceProcessor sp;
+  CHECK_OK(sp.Load(test_model_file));
+
+  ThreadPool thread_pool(2);
+  const std::string text = LoadTestData("wagahaiwa_nekodearu.txt", 10);
+
+  for (const auto& extra_opt : {"", "bos:eos:reverse"}) {
+    CHECK_OK(sp.SetEncodeExtraOptions(extra_opt));
+    for (const absl::string_view input :
+         {absl::string_view("   \t\n  "), absl::string_view(text)}) {
+      std::vector<int> expected_ids;
+      std::vector<std::string> expected_pieces;
+      SentencePieceText expected_spt;
+      CHECK_OK(sp.Encode(input, &expected_ids));
+      CHECK_OK(sp.Encode(input, &expected_pieces));
+      CHECK_OK(sp.Encode(input, &expected_spt));
+
+      for (const int chunk_size : {1, 4, 32}) {
+        std::vector<int> actual_ids;
+        std::vector<std::string> actual_pieces;
+        SentencePieceText actual_spt;
+        CHECK_OK(
+            sp.ParallelEncode(input, chunk_size, thread_pool, &actual_ids));
+        CHECK_OK(
+            sp.ParallelEncode(input, chunk_size, thread_pool, &actual_pieces));
+        CHECK_OK(
+            sp.ParallelEncode(input, chunk_size, thread_pool, &actual_spt));
+        EXPECT_EQ(expected_ids, actual_ids);
+        EXPECT_EQ(expected_pieces, actual_pieces);
+        ExpectSptEqual(expected_spt, actual_spt);
+      }
+    }
+  }
+
+  // Malformed max_sentencepiece_length values must not overflow overlap.
+  for (const int max_len : {-1, 0, std::numeric_limits<int>::max()}) {
+    ModelProto model_proto = sp.model_proto();
+    model_proto.mutable_trainer_spec()->set_max_sentencepiece_length(max_len);
+    SentencePieceProcessor malformed_sp;
+    CHECK_OK(malformed_sp.Load(model_proto));
+    std::vector<int> expected_ids, actual_ids;
+    CHECK_OK(malformed_sp.Encode(text, &expected_ids));
+    CHECK_OK(malformed_sp.ParallelEncode(text, 1, thread_pool, &actual_ids));
+    EXPECT_EQ(expected_ids, actual_ids);
   }
 }
 

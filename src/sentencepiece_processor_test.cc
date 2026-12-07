@@ -1595,4 +1595,172 @@ TEST(SentencePieceProcessorTest, FailedReloadResetsCachedSpecialIds) {
   EXPECT_EQ(-1, sp.pad_id());
 }
 
+TEST(SentencePieceProcessorTest, NBestAndSampleOptimizedMatchProto) {
+  for (bool byte_fallback : {false, true}) {
+    ModelProto model_proto;
+    auto add_sp = [&](absl::string_view piece, float score,
+                      ModelProto::SentencePiece::Type type =
+                          ModelProto::SentencePiece::NORMAL) {
+      auto* sp = model_proto.add_pieces();
+      sp->set_piece(std::string(piece));
+      sp->set_score(score);
+      sp->set_type(type);
+    };
+    add_sp("<unk>", 0.0f, ModelProto::SentencePiece::UNKNOWN);
+    add_sp("<s>", 0.0f, ModelProto::SentencePiece::CONTROL);
+    add_sp("</s>", 0.0f, ModelProto::SentencePiece::CONTROL);
+    add_sp(WS, 0.0f);
+    add_sp("a", -0.1f);
+    add_sp("b", -0.2f);
+    add_sp("c", -0.3f);
+    add_sp("ab", -0.15f);
+    add_sp("bc", -0.25f);
+    if (byte_fallback) {
+      for (int i = 0; i < 256; ++i) {
+        add_sp(ByteToPiece(static_cast<unsigned char>(i)), -10.0f,
+               ModelProto::SentencePiece::BYTE);
+      }
+    }
+    model_proto.mutable_trainer_spec()->set_model_type(TrainerSpec::UNIGRAM);
+    model_proto.mutable_trainer_spec()->set_byte_fallback(byte_fallback);
+    *(model_proto.mutable_normalizer_spec()) = MakeDefaultNormalizerSpec();
+
+    SentencePieceProcessor sp;
+    ASSERT_TRUE(sp.Load(model_proto).ok());
+
+    const std::vector<std::string> inputs = {"", "   ", "abc", "abcXYZdef",
+                                             "abc \x80\x81 abc"};
+    const std::vector<std::string> options = {
+        "", "reverse", "bos:eos:reverse:unk", "reverse:bos:eos:unk"};
+
+    for (const auto& opt : options) {
+      ASSERT_TRUE(sp.SetEncodeExtraOptions(opt).ok());
+      for (const auto& input : inputs) {
+        NBestSentencePieceText nbest_spt;
+        ASSERT_TRUE(sp.NBestEncode(input, 3, &nbest_spt).ok());
+
+        std::vector<std::vector<std::string>> nbest_pieces;
+        std::vector<std::vector<int>> nbest_ids;
+        ASSERT_TRUE(sp.NBestEncode(input, 3, &nbest_pieces).ok());
+        ASSERT_TRUE(sp.NBestEncode(input, 3, &nbest_ids).ok());
+
+        ASSERT_EQ(nbest_spt.nbests_size(),
+                  static_cast<int>(nbest_pieces.size()));
+        ASSERT_EQ(nbest_spt.nbests_size(), static_cast<int>(nbest_ids.size()));
+        for (int n = 0; n < nbest_spt.nbests_size(); ++n) {
+          const auto& spt = nbest_spt.nbests(n);
+          ASSERT_EQ(spt.pieces_size(),
+                    static_cast<int>(nbest_pieces[n].size()));
+          ASSERT_EQ(spt.pieces_size(), static_cast<int>(nbest_ids[n].size()));
+          for (int i = 0; i < spt.pieces_size(); ++i) {
+            EXPECT_EQ(spt.pieces(i).piece(), nbest_pieces[n][i]);
+            EXPECT_EQ(spt.pieces(i).id(), nbest_ids[n][i]);
+          }
+        }
+
+        std::vector<std::string> enc_pieces, sample_pieces;
+        std::vector<int> enc_ids, sample_ids;
+        ASSERT_TRUE(sp.Encode(input, &enc_pieces).ok());
+        ASSERT_TRUE(sp.Encode(input, &enc_ids).ok());
+        ASSERT_TRUE(sp.SampleEncode(input, 1, 0.5f, &sample_pieces).ok());
+        ASSERT_TRUE(sp.SampleEncode(input, 1, 0.5f, &sample_ids).ok());
+        EXPECT_EQ(enc_pieces, sample_pieces);
+        EXPECT_EQ(enc_ids, sample_ids);
+        ASSERT_TRUE(sp.SampleEncode(input, -1, 0.5f, &sample_pieces).ok());
+        ASSERT_TRUE(sp.SampleEncode(input, -1, 0.5f, &sample_ids).ok());
+        ASSERT_TRUE(sp.SampleEncode(input, 3, 0.5f, &sample_pieces).ok());
+        ASSERT_TRUE(sp.SampleEncode(input, 3, 0.5f, &sample_ids).ok());
+        EXPECT_THAT(nbest_pieces, ::testing::Contains(sample_pieces));
+        EXPECT_THAT(nbest_ids, ::testing::Contains(sample_ids));
+      }
+    }
+
+    std::vector<std::string> sample_pieces;
+    std::vector<int> sample_ids;
+    EXPECT_FALSE(sp.SampleEncode("abc", -1, -0.1f, &sample_pieces).ok());
+    EXPECT_FALSE(sp.SampleEncode("abc", -1, -0.1f, &sample_ids).ok());
+    EXPECT_FALSE(sp.SampleEncode("abc", 1024, 0.5f, &sample_pieces).ok());
+    EXPECT_FALSE(sp.SampleEncode("abc", 1024, 0.5f, &sample_ids).ok());
+
+    // BPE model exercises the !IsNBestEncodeAvailable() path of SampleEncode.
+    model_proto.mutable_trainer_spec()->set_model_type(TrainerSpec::BPE);
+    ASSERT_TRUE(sp.Load(model_proto).ok());
+    std::vector<std::vector<std::string>> bpe_nbest;
+    EXPECT_FALSE(sp.NBestEncode("abc", 2, &bpe_nbest).ok());
+    ASSERT_TRUE(sp.SampleEncode("abc", -1, 0.0f, &sample_pieces).ok());
+    ASSERT_TRUE(sp.SampleEncode("abc", -1, 0.0f, &sample_ids).ok());
+    std::vector<std::string> bpe_pieces;
+    std::vector<int> bpe_ids;
+    ASSERT_TRUE(sp.Encode("abc", &bpe_pieces).ok());
+    ASSERT_TRUE(sp.Encode("abc", &bpe_ids).ok());
+    EXPECT_EQ(bpe_pieces, sample_pieces);
+    EXPECT_EQ(bpe_ids, sample_ids);
+  }
+}
+
+TEST(SentencePieceProcessorTest, ReverseExtraOptionsEmptyAndSmallInputs) {
+  ModelProto model_proto;
+  auto add_sp = [&](absl::string_view piece, float score,
+                    ModelProto::SentencePiece::Type type =
+                        ModelProto::SentencePiece::NORMAL) {
+    auto* sp = model_proto.add_pieces();
+    sp->set_piece(std::string(piece));
+    sp->set_score(score);
+    sp->set_type(type);
+  };
+  add_sp("<unk>", 0.0f, ModelProto::SentencePiece::UNKNOWN);  // 0
+  add_sp("<s>", 0.0f, ModelProto::SentencePiece::CONTROL);    // 1
+  add_sp("</s>", 0.0f, ModelProto::SentencePiece::CONTROL);   // 2
+  add_sp(WS, 0.0f);                                           // 3
+  add_sp("a", -0.1f);                                         // 4
+  add_sp("b", -0.2f);                                         // 5
+  add_sp("c", -0.3f);                                         // 6
+
+  model_proto.mutable_trainer_spec()->set_model_type(TrainerSpec::UNIGRAM);
+  *(model_proto.mutable_normalizer_spec()) = MakeDefaultNormalizerSpec();
+  model_proto.mutable_normalizer_spec()->set_add_dummy_prefix(false);
+
+  SentencePieceProcessor sp;
+  ASSERT_TRUE(sp.Load(model_proto).ok());
+
+  for (const auto& opt :
+       {"reverse", "reverse:bos:eos", "bos:eos:reverse", "reverse:reverse"}) {
+    ASSERT_TRUE(sp.SetEncodeExtraOptions(opt).ok());
+    for (const auto& input : {"", "   ", "a", "ab", "abc"}) {
+      std::vector<int> ids;
+      std::vector<std::string> pieces;
+      SentencePieceText spt;
+      ASSERT_TRUE(sp.Encode(input, &ids).ok());
+      ASSERT_TRUE(sp.Encode(input, &pieces).ok());
+      ASSERT_TRUE(sp.Encode(input, &spt).ok());
+      ASSERT_EQ(static_cast<int>(ids.size()), spt.pieces_size());
+      ASSERT_EQ(static_cast<int>(pieces.size()), spt.pieces_size());
+      for (int i = 0; i < spt.pieces_size(); ++i) {
+        EXPECT_EQ(ids[i], spt.pieces(i).id());
+        EXPECT_EQ(pieces[i], spt.pieces(i).piece());
+      }
+    }
+  }
+
+  ASSERT_TRUE(sp.SetEncodeExtraOptions("reverse:bos:eos").ok());
+  std::vector<int> empty_ids;
+  std::vector<std::string> empty_pieces;
+  ASSERT_TRUE(sp.Encode("", &empty_ids).ok());
+  ASSERT_TRUE(sp.Encode("", &empty_pieces).ok());
+  EXPECT_EQ(empty_ids, (std::vector<int>{1, 2}));
+  EXPECT_EQ(empty_pieces, (std::vector<std::string>{"<s>", "</s>"}));
+
+  for (const auto& opt : {"reverse", "reverse:bos:eos", "bos:eos:reverse"}) {
+    ASSERT_TRUE(sp.SetDecodeExtraOptions(opt).ok());
+    std::string text;
+    SentencePieceText spt;
+    ASSERT_TRUE(sp.Decode(std::vector<int>{}, &text).ok());
+    ASSERT_TRUE(sp.Decode(std::vector<int>{}, &spt).ok());
+    EXPECT_EQ(text, spt.text());
+    ASSERT_TRUE(sp.Decode(std::vector<int>{4, 5, 6}, &text).ok());
+    ASSERT_TRUE(sp.Decode(std::vector<int>{4, 5, 6}, &spt).ok());
+    EXPECT_EQ(text, spt.text());
+  }
+}
+
 }  // namespace sentencepiece

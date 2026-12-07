@@ -444,8 +444,21 @@ class SentencePieceProcessor {
                                  T* output) const;
 
   template <typename T>
+  absl::Status PopulateEncodeResult(
+      const std::vector<std::pair<absl::string_view, int>>& result,
+      std::vector<T>* output) const;
+
+  template <typename T>
   absl::Status EncodeOptimized(absl::string_view input,
                                std::vector<T>* output) const;
+
+  template <typename T>
+  absl::Status NBestEncodeOptimized(absl::string_view input, int nbest_size,
+                                    std::vector<std::vector<T>>* output) const;
+
+  template <typename T>
+  absl::Status SampleEncodeOptimized(absl::string_view input, int nbest_size,
+                                     float alpha, std::vector<T>* output) const;
 
   template <typename T>
   absl::Status DecodeOptimized(absl::Span<const T> input,

@@ -82,6 +82,39 @@ inline bool IsUnknownId(const ModelInterface& model, int unk_id, int id) {
          (id >= 0 && id < model.GetPieceSize() && model.IsUnknown(id));
 }
 
+absl::Status SampleEncodeToResult(const ModelInterface& model,
+                                  absl::string_view normalized, int nbest_size,
+                                  float alpha, EncodeResult* result) {
+  if (!model.IsNBestEncodeAvailable() || nbest_size < 0) {
+    RET_CHECK(model.IsSampleEncodeAvailable())
+        << "SampleEncode is not available for the current model.";
+    *result = model.SampleEncode(normalized, alpha);
+  } else if (nbest_size == 1 || nbest_size == 0) {
+    *result = model.Encode(normalized);
+  } else if (nbest_size > 1) {
+    auto nbests = model.NBestEncode(normalized, nbest_size);
+    RET_CHECK(!nbests.empty()) << "NBestEncode returns empty result.";
+
+    std::vector<double> log_probs;
+    log_probs.reserve(nbests.size());
+    std::transform(nbests.begin(), nbests.end(), std::back_inserter(log_probs),
+                   [alpha](const auto& nbest) { return alpha * nbest.second; });
+
+    const double Z = log_domain::LogSum(log_probs);
+    std::vector<double> probs;
+    probs.reserve(log_probs.size());
+    std::transform(
+        log_probs.begin(), log_probs.end(), std::back_inserter(probs),
+        [Z](const auto& log_prob) { return std::exp(log_prob - Z); });
+    log_domain::SanitizeDiscreteProbs(&probs);
+
+    auto* mt = random::GetRandomGenerator();
+    std::discrete_distribution<int> dist(probs.begin(), probs.end());
+    *result = std::move(nbests[dist(*mt)].first);
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 SentencePieceProcessor::SentencePieceProcessor() {}
@@ -235,72 +268,25 @@ absl::Status SentencePieceProcessor::Decode(absl::Span<const int> ids,
 absl::Status SentencePieceProcessor::NBestEncode(
     absl::string_view input, int nbest_size,
     std::vector<std::vector<std::string>>* pieces) const {
-  RET_CHECK_STATUS_STL(pieces);
-
-  Arena arena;
-  auto* spt = Arena::Create<NBestSentencePieceText>(&arena);
-  ABSL_RETURN_IF_ERROR(NBestEncode(input, nbest_size, spt));
-  pieces->reserve(spt->nbests().size());
-  for (const auto& nbest : spt->nbests()) {
-    std::vector<std::string>& result = pieces->emplace_back();
-    result.reserve(nbest.pieces().size());
-    for (const auto& sp : nbest.pieces()) {
-      result.emplace_back(sp.piece());
-    }
-  }
-
-  return absl::OkStatus();
+  return NBestEncodeOptimized(input, nbest_size, pieces);
 }
 
 absl::Status SentencePieceProcessor::NBestEncode(
     absl::string_view input, int nbest_size,
     std::vector<std::vector<int>>* ids) const {
-  RET_CHECK_STATUS_STL(ids);
-
-  Arena arena;
-  auto* spt = Arena::Create<NBestSentencePieceText>(&arena);
-  ABSL_RETURN_IF_ERROR(NBestEncode(input, nbest_size, spt));
-  ids->reserve(spt->nbests().size());
-  for (const auto& nbest : spt->nbests()) {
-    std::vector<int>& result = ids->emplace_back();
-    result.reserve(nbest.pieces().size());
-    for (const auto& sp : nbest.pieces()) {
-      result.emplace_back(sp.id());
-    }
-  }
-
-  return absl::OkStatus();
+  return NBestEncodeOptimized(input, nbest_size, ids);
 }
 
 absl::Status SentencePieceProcessor::SampleEncode(
     absl::string_view input, int nbest_size, float alpha,
     std::vector<std::string>* pieces) const {
-  RET_CHECK_STATUS_STL(pieces);
-
-  Arena arena;
-  auto* spt = Arena::Create<SentencePieceText>(&arena);
-  ABSL_RETURN_IF_ERROR(SampleEncode(input, nbest_size, alpha, spt));
-  pieces->reserve(spt->pieces().size());
-  for (const auto& sp : spt->pieces()) {
-    pieces->emplace_back(sp.piece());
-  }
-
-  return absl::OkStatus();
+  return SampleEncodeOptimized(input, nbest_size, alpha, pieces);
 }
 
 absl::Status SentencePieceProcessor::SampleEncode(absl::string_view input,
                                                   int nbest_size, float alpha,
                                                   std::vector<int>* ids) const {
-  RET_CHECK_STATUS_STL(ids);
-
-  Arena arena;
-  auto* spt = Arena::Create<SentencePieceText>(&arena);
-  ABSL_RETURN_IF_ERROR(SampleEncode(input, nbest_size, alpha, spt));
-  for (const auto& sp : spt->pieces()) {
-    ids->emplace_back(sp.id());
-  }
-
-  return absl::OkStatus();
+  return SampleEncodeOptimized(input, nbest_size, alpha, ids);
 }
 
 absl::Status SentencePieceProcessor::PopulateSentencePieceText(
@@ -461,40 +447,11 @@ absl::Status SentencePieceProcessor::SampleEncode(
   ABSL_RETURN_IF_ERROR(
       normalizer_->Normalize(input, &normalized, &norm_to_orig));
 
-  if (!model_->IsNBestEncodeAvailable() || nbest_size < 0) {
-    RET_CHECK(model_->IsSampleEncodeAvailable())
-        << "SampleEncode is not available for the current model.";
-    const auto result = model_->SampleEncode(normalized, alpha);
-    ABSL_RETURN_IF_ERROR(PopulateSentencePieceText(input, normalized,
-                                                   norm_to_orig, result, spt));
-  } else if (nbest_size == 1 || nbest_size == 0) {
-    const auto result = model_->Encode(normalized);
-    ABSL_RETURN_IF_ERROR(PopulateSentencePieceText(input, normalized,
-                                                   norm_to_orig, result, spt));
-  } else if (nbest_size > 1) {
-    const auto nbests = model_->NBestEncode(normalized, nbest_size);
-    RET_CHECK(!nbests.empty()) << "NBestEncode returns empty result.";
-
-    std::vector<double> log_probs;
-    log_probs.reserve(nbests.size());
-    std::transform(nbests.begin(), nbests.end(), std::back_inserter(log_probs),
-                   [alpha](const auto& nbest) { return alpha * nbest.second; });
-
-    const double Z = log_domain::LogSum(log_probs);
-    std::vector<double> probs;
-    probs.reserve(log_probs.size());
-    std::transform(
-        log_probs.begin(), log_probs.end(), std::back_inserter(probs),
-        [Z](const auto& log_prob) { return std::exp(log_prob - Z); });
-    log_domain::SanitizeDiscreteProbs(&probs);
-
-    auto* mt = random::GetRandomGenerator();
-    std::discrete_distribution<int> dist(probs.begin(), probs.end());
-    ABSL_RETURN_IF_ERROR(PopulateSentencePieceText(
-        input, normalized, norm_to_orig, nbests[dist(*mt)].first, spt));
-  }
-
-  return absl::OkStatus();
+  EncodeResult result;
+  ABSL_RETURN_IF_ERROR(
+      SampleEncodeToResult(*model_, normalized, nbest_size, alpha, &result));
+  return PopulateSentencePieceText(input, normalized, norm_to_orig, result,
+                                   spt);
 }
 
 absl::Status SentencePieceProcessor::Decode(
@@ -880,9 +837,23 @@ absl::Status SentencePieceProcessor::ParallelEncodeInternal(
   ABSL_RETURN_IF_ERROR(
       normalizer_->Normalize(input, &normalized, &norm_to_orig));
 
-  // Set the overlap to be 2x the maximum piece length.
-  size_t overlap = model_proto().trainer_spec().max_sentencepiece_length() * 2;
-  size_t num_chunks = (input_unicode.size() + chunk_len - 1) / chunk_len;
+  // Set the overlap to be 2x the maximum piece length, clamped to
+  // input_unicode.size() to avoid overflow on malformed specs.
+  const size_t max_piece_len = static_cast<size_t>(std::max<int>(
+      0, model_proto().trainer_spec().max_sentencepiece_length()));
+  const size_t overlap = max_piece_len > input_unicode.size() / 2
+                             ? input_unicode.size()
+                             : max_piece_len * 2;
+  // Enforce a minimum chunk length of at least 4x overlap (and at least 128)
+  // to prevent O(input_size * overlap / chunk_len) blowup on tiny chunk_len.
+  constexpr size_t kMinChunkLen = 128;
+  const size_t min_chunk_len =
+      overlap > input_unicode.size() / 4
+          ? input_unicode.size()
+          : std::min(input_unicode.size(), std::max(overlap * 4, kMinChunkLen));
+  chunk_len =
+      std::min(input_unicode.size(), std::max(chunk_len, min_chunk_len));
+  size_t num_chunks = (input_unicode.size() - 1) / chunk_len + 1;
 
   // Split unnormalized input into chunks, and then map those to chunks in the
   // normalized text.
@@ -1181,11 +1152,18 @@ absl::Status SentencePieceProcessor::ApplyExtraOptions(
   for (const auto& extra_option : extra_options) {
     switch (extra_option) {
       case REVERSE:
+        // Avoid calling std::reverse on empty/single-element containers, which
+        // can trigger a null-pointer decrement miscompile in libc++
+        // std::__reverse_impl under instrumented Clang/AFL++ builds.
         if constexpr (std::is_same_v<T, SentencePieceText>) {
-          std::reverse(output->mutable_pieces()->begin(),
-                       output->mutable_pieces()->end());
+          if (output->pieces_size() > 1) {
+            std::reverse(output->mutable_pieces()->begin(),
+                         output->mutable_pieces()->end());
+          }
         } else {
-          std::reverse(output->begin(), output->end());
+          if (output->size() > 1) {
+            std::reverse(output->begin(), output->end());
+          }
         }
         break;
       case EOS:
@@ -1314,23 +1292,12 @@ std::string SentencePieceProcessor::serialized_model_proto() const {
 }
 
 template <typename T>
-absl::Status SentencePieceProcessor::EncodeOptimized(
-    absl::string_view input, std::vector<T>* output) const {
-  RET_CHECK_STATUS_STL(output);
-
-  if (input.empty()) {
-    return ApplyExtraOptions(encode_extra_options_, output);
-  }
-
-  std::string normalized;
-  ABSL_RETURN_IF_ERROR(
-      normalizer_->Normalize(input, &normalized, /*norm_to_orig=*/nullptr));
-  const EncodeResult result = model_->Encode(normalized);
+absl::Status SentencePieceProcessor::PopulateEncodeResult(
+    const EncodeResult& result, std::vector<T>* output) const {
   const bool byte_fallback_enabled = model_->ByteFallbackEnabled();
   const bool has_unk_piece = HasUnkPieceOption();
   bool is_prev_unk = false;
   output->reserve(result.size());
-
   for (const auto& piece : result) {
     const absl::string_view w = piece.first;
     RET_CHECK(!piece.first.empty()) << "Empty piece is not allowed.";
@@ -1379,6 +1346,74 @@ absl::Status SentencePieceProcessor::EncodeOptimized(
   }
 
   return ApplyExtraOptions(encode_extra_options_, output);
+}
+
+template <typename T>
+absl::Status SentencePieceProcessor::EncodeOptimized(
+    absl::string_view input, std::vector<T>* output) const {
+  RET_CHECK_STATUS_STL(output);
+
+  if (input.empty()) {
+    return ApplyExtraOptions(encode_extra_options_, output);
+  }
+
+  std::string normalized;
+  ABSL_RETURN_IF_ERROR(
+      normalizer_->Normalize(input, &normalized, /*norm_to_orig=*/nullptr));
+  const EncodeResult result = model_->Encode(normalized);
+  return PopulateEncodeResult(result, output);
+}
+
+template <typename T>
+absl::Status SentencePieceProcessor::NBestEncodeOptimized(
+    absl::string_view input, int nbest_size,
+    std::vector<std::vector<T>>* output) const {
+  RET_CHECK_STATUS_STL(output);
+
+  RET_CHECK_LE(nbest_size, kMaxNBestSize)
+      << "nbest_size must be nbest_size <= " << kMaxNBestSize;
+
+  std::string normalized;
+  ABSL_RETURN_IF_ERROR(
+      normalizer_->Normalize(input, &normalized, /*norm_to_orig=*/nullptr));
+
+  RET_CHECK(model_->IsNBestEncodeAvailable())
+      << "NBestEncode is not available for the current model.";
+
+  const auto nbests = model_->NBestEncode(normalized, nbest_size);
+  RET_CHECK(!nbests.empty()) << "NBestEncode returns empty result.";
+
+  output->reserve(nbests.size());
+  for (const auto& result : nbests) {
+    auto status = PopulateEncodeResult(result.first, &output->emplace_back());
+    if (!status.ok()) {
+      output->clear();
+      return status;
+    }
+  }
+
+  return absl::OkStatus();
+}
+
+template <typename T>
+absl::Status SentencePieceProcessor::SampleEncodeOptimized(
+    absl::string_view input, int nbest_size, float alpha,
+    std::vector<T>* output) const {
+  RET_CHECK_STATUS_STL(output);
+
+  RET_CHECK(std::isfinite(alpha));
+  RET_CHECK_GE(alpha, 0.0);
+  RET_CHECK_LE(nbest_size, kMaxNBestSize)
+      << "nbest_size must be nbest_size <= " << kMaxNBestSize;
+
+  std::string normalized;
+  ABSL_RETURN_IF_ERROR(
+      normalizer_->Normalize(input, &normalized, /*norm_to_orig=*/nullptr));
+
+  EncodeResult result;
+  ABSL_RETURN_IF_ERROR(
+      SampleEncodeToResult(*model_, normalized, nbest_size, alpha, &result));
+  return PopulateEncodeResult(result, output);
 }
 
 template <typename T>
