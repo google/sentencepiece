@@ -193,7 +193,7 @@ By default, using `return_type='offset_mapping'` returns **Unicode character off
 ```python
 import sentencepiece as spm
 
-sp = spm.SentencePieceProcessor(model_file='test/botchan_en_unigram_1000.model')
+sp = spm.SentencePieceProcessor(model_file='test/kyoto_ja_unigram_8000.model')
 
 text = "吾輩は猫である。"
 
