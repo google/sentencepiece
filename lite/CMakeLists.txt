@@ -330,6 +330,30 @@ if (SPM_LITE_ENABLE_UTF8_RANGE AND TARGET utf8_validity)
   endif()
 endif()
 
+if (ATOMIC_LIB)
+  target_link_libraries(sentencepiece_lite PUBLIC ${ATOMIC_LIB})
+endif()
+
+# Standalone zero-dependency runtime without utf8_range/protobuf/absl
+add_library(sentencepiece_lite_standalone STATIC
+  sentencepiece_lite.cc
+  sentencepiece_lite.h
+  "${LITE_FBS_GEN_HDR}"
+)
+
+add_dependencies(sentencepiece_lite_standalone generate_sentencepiece_lite_fbs)
+
+target_include_directories(sentencepiece_lite_standalone PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
+)
+
+target_link_libraries(sentencepiece_lite_standalone PUBLIC ${SPM_FLATBUFFERS_TARGET})
+
+if (ATOMIC_LIB)
+  target_link_libraries(sentencepiece_lite_standalone PUBLIC ${ATOMIC_LIB})
+endif()
+
 # ------------------------------------------------------------------------------
 # 2. Target: cached_sentencepiece_lite
 # High-performance 2-Way Set-Associative Token Cache for SentencePieceLite
@@ -436,6 +460,28 @@ if (BUILD_TESTING OR SPM_BUILD_TEST OR SENTENCEPIECE_LITE_STANDALONE_BUILD)
   add_test(
     NAME sentencepiece_lite_test
     COMMAND sentencepiece_lite_test
+    WORKING_DIRECTORY ${SPM_ROOT_DIR}
+  )
+
+  add_executable(sentencepiece_lite_standalone_test
+    sentencepiece_lite_standalone_test.cc
+  )
+
+  target_include_directories(sentencepiece_lite_standalone_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_BINARY_DIR}
+    ${SPM_ROOT_DIR}/third_party/darts_clone
+  )
+
+  target_link_libraries(sentencepiece_lite_standalone_test
+    sentencepiece_lite_standalone
+    ${SPM_FLATBUFFERS_TARGET}
+    gtest_main
+  )
+
+  add_test(
+    NAME sentencepiece_lite_standalone_test
+    COMMAND sentencepiece_lite_standalone_test
     WORKING_DIRECTORY ${SPM_ROOT_DIR}
   )
 

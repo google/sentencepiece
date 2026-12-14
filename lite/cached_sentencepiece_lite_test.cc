@@ -23,6 +23,7 @@
 #include <ios>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -483,6 +484,126 @@ TEST_F(CachedSentencePieceLiteTest, TagCollisionProtection) {
   EXPECT_EQ(res2[0], 30);
   EXPECT_EQ(res2[1], 40);
   EXPECT_EQ(res2[2], 50);
+}
+
+TEST_F(CachedSentencePieceLiteTest, MovedFromTokenCacheIsSafe) {
+  TokenCache source(TokenCache::Capacity::kTiny);
+  TokenCache moved_to = std::move(source);
+  const int32_t ids[] = {7, 8};
+  size_t count = 99;
+  // NOLINTBEGIN(bugprone-use-after-move)
+  EXPECT_EQ(source.Lookup(1, 1, &count), nullptr);
+  EXPECT_EQ(count, 99U);
+  source.Insert(1, 1, ids, 2);
+  EXPECT_EQ(source.Lookup(1, 1, &count), nullptr);
+
+  source.Clear();
+  source.Insert(1, 1, ids, 2);
+  const int32_t* found = source.Lookup(1, 1, &count);
+  // NOLINTEND(bugprone-use-after-move)
+  ASSERT_NE(found, nullptr);
+  EXPECT_EQ(count, 2U);
+  EXPECT_EQ(found[0], 7);
+  EXPECT_EQ(found[1], 8);
+  EXPECT_EQ(moved_to.capacity(), 2048U);
+}
+
+TEST_F(CachedSentencePieceLiteTest, ReusedProcessorAddressDoesNotCollide) {
+  const std::string model_path2 =
+      "test_data/wagahaiwa_nekodearu_2000_bpe_byte.model";
+  const std::string model_bytes2 = ReadFile(model_path2);
+  ::sentencepiece::ModelProto proto2;
+  ASSERT_TRUE(proto2.ParseFromString(model_bytes2));
+  auto fbs_bytes_or2 = ::sentencepiece::lite::ToFlatbuffer(proto2);
+  ASSERT_TRUE(fbs_bytes_or2.ok()) << fbs_bytes_or2.status();
+  const std::string model_buffer2 = std::move(*fbs_bytes_or2);
+
+  const std::string text = "Hello world!";
+  std::vector<int> expected1;
+  std::vector<int> expected2;
+  ASSERT_EQ(processor_->Encode(text, &expected1), StatusCode::kOk);
+  {
+    SentencePieceLiteProcessor p2(model_buffer2);
+    ASSERT_EQ(p2.status(), StatusCode::kOk);
+    ASSERT_EQ(p2.Encode(text, &expected2), StatusCode::kOk);
+  }
+  ASSERT_NE(expected1, expected2);
+
+  TokenCache shared_cache;
+  std::optional<SentencePieceLiteProcessor> slot;
+  slot.emplace(model_buffer_);
+  ASSERT_EQ(slot->status(), StatusCode::kOk);
+  const SentencePieceLiteProcessor* const first_addr = &*slot;
+  const uint64_t first_id = slot->instance_id();
+  EXPECT_NE(first_id, 0U);
+
+  std::vector<int> ids1;
+  ASSERT_EQ(CachedSentencePieceLite::Encode(*slot, shared_cache, text, &ids1),
+            StatusCode::kOk);
+  EXPECT_EQ(ids1, expected1);
+
+  // Reconstruct a different model at the exact same address.
+  slot.emplace(model_buffer2);
+  ASSERT_EQ(slot->status(), StatusCode::kOk);
+  ASSERT_EQ(&*slot, first_addr);
+  EXPECT_NE(slot->instance_id(), 0U);
+  EXPECT_NE(slot->instance_id(), first_id);
+
+  std::vector<int> ids2;
+  ASSERT_EQ(CachedSentencePieceLite::Encode(*slot, shared_cache, text, &ids2),
+            StatusCode::kOk);
+  EXPECT_EQ(ids2, expected2);
+
+  // Unloaded / invalid processors report instance_id() == 0.
+  SentencePieceLiteProcessor invalid_processor("");
+  EXPECT_NE(invalid_processor.status(), StatusCode::kOk);
+  EXPECT_EQ(invalid_processor.instance_id(), 0U);
+}
+
+TEST_F(CachedSentencePieceLiteTest, UnigramMatchesUncachedViterbiTieBreak) {
+  ::sentencepiece::ModelProto proto;
+  auto* trainer_spec = proto.mutable_trainer_spec();
+  trainer_spec->set_model_type(::sentencepiece::TrainerSpec::UNIGRAM);
+  trainer_spec->set_unk_id(0);
+
+  auto* normalizer_spec = proto.mutable_normalizer_spec();
+  normalizer_spec->set_name("identity");
+  normalizer_spec->set_add_dummy_prefix(false);
+  normalizer_spec->set_remove_extra_whitespaces(false);
+  normalizer_spec->set_escape_whitespaces(false);
+
+  auto add_piece = [&proto](
+                       std::string_view piece, float score,
+                       ::sentencepiece::ModelProto::SentencePiece::Type type =
+                           ::sentencepiece::ModelProto::SentencePiece::NORMAL) {
+    auto* p = proto.add_pieces();
+    p->set_piece(piece.data(), piece.size());
+    p->set_score(score);
+    p->set_type(type);
+  };
+  add_piece("<unk>", 0.0f,
+            ::sentencepiece::ModelProto::SentencePiece::UNKNOWN);  // 0
+  add_piece("!", -10.0f);                                          // 1
+  add_piece("a", -4.9f);                                           // 2
+  add_piece("aa", -9.8f);                                          // 3
+
+  auto fbs_or = ::sentencepiece::lite::ToFlatbuffer(proto);
+  ASSERT_TRUE(fbs_or.ok()) << fbs_or.status();
+  SentencePieceLiteProcessor unigram(*fbs_or);
+  ASSERT_EQ(unigram.status(), StatusCode::kOk);
+
+  std::vector<int> expected;
+  ASSERT_EQ(unigram.Encode("!aaa", &expected), StatusCode::kOk);
+  ASSERT_EQ(expected, (std::vector<int>{1, 2, 3}));
+
+  TokenCache cache;
+  for (int i = 0; i < 2; ++i) {
+    std::vector<int> cached_ids;
+    ASSERT_EQ(
+        CachedSentencePieceLite::Encode(unigram, cache, "!aaa", &cached_ids),
+        StatusCode::kOk);
+    EXPECT_EQ(cached_ids, expected);
+  }
 }
 
 }  // namespace

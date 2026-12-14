@@ -30,10 +30,10 @@ namespace sentencepiece::lite {
 struct ConverterOptions {
   // If true, skips building the character bigram trie during conversion.
   // - In BPE mode: This option is ignored (bigrams are always built).
-  // - In Unigram mode: Setting this to true speeds up model conversion and
-  //   reduces model size. However, pre-tokenization
-  //   (PretokenizeAtSafeBoundaries) becomes unavailable because it relies on
-  //   the character bigram trie.
+  // - In Unigram and MaxMatch modes: Setting this to true speeds up model
+  //   conversion and reduces model size. However, pre-tokenization
+  //   (PretokenizeAtSafeBoundaries) and CachedSentencePieceLite chunking
+  //   become unavailable because they rely on the character bigram trie.
   bool skip_char_bigrams = false;
 
   // If true, automatically converts pieces containing null bytes ('\0') into
@@ -52,6 +52,16 @@ struct ConverterOptions {
   // fall back to and operate as UNIGRAM at runtime in
   // SentencePieceLiteProcessor.
   bool allow_unsupported_model_type = false;
+
+  // TEMPORARY: If true, enables MAXMATCH model conversion.
+  // Official support for MAXMATCH will be introduced in 0.3.0.
+  // Since MaxMatch is agnostic to the training algorithm, trained models from
+  // either Unigram or BPE can work with MaxMatch.
+  // TODO(taku): Decide how to configure/reconcile the training-time model type
+  // and the tokenization-time model type.
+  // - If set to true, converts the model to ModelType_MAXMATCH in the output
+  //   FlatBuffers.
+  bool temporary_enable_maxmatch = false;
 };
 
 // Converts a standard SentencePiece ModelProto into a serialized FlatBuffers

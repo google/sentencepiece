@@ -15,6 +15,7 @@
 #include "sentencepiece_lite.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cassert>
 #include <cfloat>
@@ -59,6 +60,12 @@
 #define SPM_LITE_RESTRICT
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SPM_LITE_ALWAYS_INLINE __attribute__((always_inline))
+#else
+#define SPM_LITE_ALWAYS_INLINE
+#endif
+
 namespace sentencepiece::lite {
 namespace {
 
@@ -78,6 +85,12 @@ using InlineVector = std::vector<T>;
 constexpr size_t kMaxInputLength =
     static_cast<size_t>(std::numeric_limits<int>::max()) - 1;
 
+// Pre-tokenized BPE chunks are typically short (1..16 symbols). Up to this
+// many initial symbols, a linear scan over current adjacent pairs is cheaper
+// than maintaining a binary heap with lazy invalidation. Tune with
+// sentencepiece_lite_benchmark.
+constexpr size_t kLinearMergeMaxSymbols = 16;
+
 constexpr size_t kModelBufferAlignment = 4;
 
 // Double-Array Trie (Darts) flat 32-bit integer array representation.
@@ -95,7 +108,6 @@ class DoubleArray {
  private:
   class DoubleArrayUnit {
    public:
-    DoubleArrayUnit() = default;
     explicit DoubleArrayUnit(uint32_t unit) : unit_(unit) {}
 
     bool has_leaf() const { return ((unit_ >> 8) & 1) == 1; }
@@ -109,12 +121,10 @@ class DoubleArray {
     }
 
    private:
-    uint32_t unit_ = 0;
+    uint32_t unit_;
   };
 
  public:
-  DoubleArray() = default;
-
   void set_array(const void* ptr, size_t size = 0) {
     array_ = static_cast<const uint32_t*>(ptr);
     size_ = size;
@@ -226,18 +236,14 @@ class DoubleArray {
         if (((i ^ unit.offset()) | 0xFF) >= size_) {
           return false;
         }
-        // Verify that if this node has a leaf, the target null-transition unit
-        // is actually a valid leaf/value node (with Bit 31 set, label > 0xFF).
-        if (unit.has_leaf()) {
-          if (DoubleArrayUnit(array_[i ^ unit.offset()]).label() <= 0xFF) {
-            return false;
-          }
+        // A node with a leaf must point at a value unit (Bit 31 set).
+        if (unit.has_leaf() &&
+            DoubleArrayUnit(array_[i ^ unit.offset()]).label() <= 0xFF) {
+          return false;
         }
       } else {
-        if (max_value_limit >= 0) {
-          if (unit.value() >= max_value_limit) {
-            return false;
-          }
+        if (max_value_limit >= 0 && unit.value() >= max_value_limit) {
+          return false;
         }
         if (check_suffix_links) {
           // Suffix links point to valid transition nodes in the same trie.
@@ -300,6 +306,7 @@ inline size_t OneCharLen(const char* src) {
   return "\1\1\1\1\1\1\1\1\1\1\1\1\2\2\3\4"[(*src & 0xFF) >> 4];
 }
 
+// Loads an unaligned 64-bit integer in little-endian byte order.
 inline uint64_t LoadLe64(const void* ptr) {
   uint64_t val;
   std::memcpy(&val, ptr, sizeof(uint64_t));
@@ -332,13 +339,9 @@ class StringScanner {
   size_t NextLen() const {
     if (empty()) return 0;
     const size_t len = OneCharLen(ptr_);
-    if (ptr_ + 4 <= end_) {
-      return len;
-    }
-    return std::min<size_t>(len, static_cast<size_t>(end_ - ptr_));
+    return ptr_ + 4 <= end_ ? len : std::min<size_t>(len, end_ - ptr_);
   }
 
-  // Advances the pointer by `n` bytes.
   void Advance(size_t n) { ptr_ += n; }
 
   // Consumes and returns the substring up to the next occurrence of `c`.
@@ -365,16 +368,12 @@ class StringScanner {
     return result;
   }
 
-  // Consumes consecutive occurrences of `c` and returns the count.
   size_t SkipAll(char c) {
     const char* start = ptr_;
-    while (ptr_ < end_ && *ptr_ == c) {
-      ++ptr_;
-    }
+    while (ptr_ < end_ && *ptr_ == c) ++ptr_;
     return ptr_ - start;
   }
 
-  // Consumes the next UTF-8 character and returns its string_view.
   std::string_view ConsumeNext() {
     if (empty()) return {};
     const size_t len = NextLen();
@@ -454,29 +453,6 @@ inline bool IsValidUTF8(std::string_view input, size_t* mblen) {
 }
 }  // namespace utf8
 
-inline void ReplaceAll(std::string_view s, std::string_view from,
-                       std::string_view to, std::string* out) {
-  if (from.empty() || s.empty()) {
-    out->append(s.data(), s.size());
-    return;
-  }
-  size_t last_pos = 0;
-  while (true) {
-    const size_t pos = s.find(from, last_pos);
-    if (pos == std::string_view::npos) {
-      break;
-    }
-    if (pos > last_pos) {
-      out->append(s.data() + last_pos, pos - last_pos);
-    }
-    out->append(to.data(), to.size());
-    last_pos = pos + from.size();
-  }
-  if (last_pos < s.size()) {
-    out->append(s.data() + last_pos, s.size() - last_pos);
-  }
-}
-
 // Formats a raw byte into its SentencePiece byte-fallback token "<0xXX>".
 std::string ByteToPiece(unsigned char c) {
   static constexpr char kHexDigits[] = "0123456789ABCDEF";
@@ -488,14 +464,10 @@ std::string ByteToPiece(unsigned char c) {
 
 class Normalizer {
  public:
-  Normalizer() = default;
-  ~Normalizer() = default;
-
   StatusCode Initialize(const NormalizerSpec* spec) {
     spec_ = spec;
     if (spec_ == nullptr) return StatusCode::kOk;
 
-    // Caches all flags to avoid pointer traversal.
     add_dummy_prefix_ = spec_->add_dummy_prefix();
     remove_extra_whitespaces_ = spec_->remove_extra_whitespaces();
     escape_whitespaces_ = spec_->escape_whitespaces();
@@ -506,12 +478,9 @@ class Normalizer {
       const uint8_t* data = spec_->precompiled_charsmap()->data();
       const size_t size = spec_->precompiled_charsmap()->size();
 
-      if (size <= sizeof(uint32_t)) {
-        return StatusCode::kInternal;
-      }
+      if (size <= sizeof(uint32_t)) return StatusCode::kInternal;
       uint32_t normalizer_trie_blob_size = 0;
       std::memcpy(&normalizer_trie_blob_size, data, sizeof(uint32_t));
-
       if (normalizer_trie_blob_size >= size - sizeof(uint32_t)) {
         return StatusCode::kInternal;
       }
@@ -534,9 +503,7 @@ class Normalizer {
   }
 
   void SetPrefixMatcher(const DoubleArray* prefix_matcher) {
-    prefix_matcher_ = (trie_.has_array() || remove_extra_whitespaces_)
-                          ? prefix_matcher
-                          : nullptr;
+    prefix_matcher_ = prefix_matcher;
   }
 
   bool CanSkipNormalization(std::string_view input) const {
@@ -554,13 +521,9 @@ class Normalizer {
 
   StatusCode Normalize(std::string_view input, std::string* normalized,
                        std::vector<size_t>* offset = nullptr) const {
-    if (offset != nullptr) {
-      offset->clear();
-    }
+    if (offset != nullptr) offset->clear();
     normalized->clear();
-    if (input.empty()) {
-      return StatusCode::kOk;
-    }
+    if (input.empty()) return StatusCode::kOk;
 
     if (spec_ == nullptr) {
       normalized->assign(input.data(), input.size());
@@ -580,30 +543,26 @@ class Normalizer {
           break;
         }
         input.remove_prefix(p.second);
-        if (offset != nullptr) {
-          consumed += p.second;
-        }
+        if (offset != nullptr) consumed += p.second;
       }
     }
-
-    if (input.empty()) {
-      return StatusCode::kOk;
-    }
+    if (input.empty()) return StatusCode::kOk;
 
     const size_t kReservedSize = input.size() * 3 / 2;
     normalized->reserve(kReservedSize);
-    if (offset != nullptr) {
-      offset->reserve(kReservedSize);
-    }
+    if (offset != nullptr) offset->reserve(kReservedSize);
 
     const std::string_view space_symbol =
         escape_whitespaces_ ? kSpaceSymbol : " ";
-
-    if (!treat_whitespace_as_suffix_ && add_dummy_prefix_) {
+    auto append_space_symbol = [&] {
       normalized->append(space_symbol.data(), space_symbol.size());
       if (offset != nullptr) {
         offset->insert(offset->end(), space_symbol.size(), consumed);
       }
+    };
+
+    if (!treat_whitespace_as_suffix_ && add_dummy_prefix_) {
+      append_space_symbol();
     }
 
     if (!trie_.has_array() && offset == nullptr) {
@@ -630,10 +589,7 @@ class Normalizer {
     }
 
     if (treat_whitespace_as_suffix_ && add_dummy_prefix_) {
-      normalized->append(space_symbol.data(), space_symbol.size());
-      if (offset != nullptr) {
-        offset->insert(offset->end(), space_symbol.size(), consumed);
-      }
+      append_space_symbol();
     }
 
     if (offset != nullptr) {
@@ -660,9 +616,7 @@ class Normalizer {
         is_prev_space = false;
       }
 
-      if (scanner.empty()) {
-        break;
-      }
+      if (scanner.empty()) break;
 
       const size_t space_count = scanner.SkipAll(' ');
       if (remove_extra_whitespaces_) {
@@ -779,20 +733,24 @@ class Normalizer {
   DoubleArray trie_;
   std::string_view normalized_;
 
-  // Cached flags avoid FlatBuffer vtable lookups inside normalization loops.
   bool add_dummy_prefix_ = true;
   bool remove_extra_whitespaces_ = true;
   bool escape_whitespaces_ = true;
   bool treat_whitespace_as_suffix_ = false;
 };
+
+uint64_t NextModelInstanceId() {
+  static std::atomic<uint64_t> next_id{1};
+  return next_id.fetch_add(1, std::memory_order_relaxed);
+}
 }  // namespace
 
 class Model {
  public:
   explicit Model(std::string_view model_buffer);
-  ~Model();
 
   StatusCode status() const { return status_; }
+  uint64_t instance_id() const { return instance_id_; }
 
   void Encode(std::string_view normalized, std::vector<int>* ids,
               std::vector<std::string_view>* pieces = nullptr,
@@ -883,18 +841,19 @@ class Model {
     return vector->Get(id) != 0;
   }
 
-  void SetScoreResetThresholdForTesting(float threshold) {
-    score_reset_threshold_ = threshold;
+  // Lowers the symbol-count threshold below which BPE uses the linear-scan
+  // agenda (0 forces the heap agenda for every chunk). Cannot exceed the
+  // compile-time capacity `kLinearMergeMaxSymbols`.
+  void SetLinearMergeMaxSymbolsForTesting(size_t max_symbols) {
+    linear_merge_max_symbols_ = std::min(max_symbols, kLinearMergeMaxSymbols);
   }
 
   int ByteToId(unsigned char b) const { return byte_to_id_[b]; }
 
   int IdToByte(int id) const {
     if (!IsByte(id) || byte_fallback_start_id_ == -1) return -1;
-    if (id >= byte_fallback_start_id_ && id < byte_fallback_start_id_ + 256) {
-      return id - byte_fallback_start_id_;
-    }
-    return -1;
+    const int byte = id - byte_fallback_start_id_;
+    return (byte >= 0 && byte < 256) ? byte : -1;
   }
 
   StatusCode PretokenizeAtSafeBoundaries(
@@ -921,15 +880,20 @@ class Model {
                  std::vector<std::string_view>* pieces = nullptr,
                  float alpha = 0.0f,
                  const FunctionRef<float()>* uniform_sampler = nullptr) const;
+  void EncodeMaxMatch(
+      std::string_view normalized, std::vector<int>* ids,
+      std::vector<std::string_view>* pieces = nullptr, float alpha = 0.0f,
+      const FunctionRef<float()>* uniform_sampler = nullptr) const;
   template <bool kReverse = false>
   void EmitPiece(int id, std::string_view piece, std::vector<int>* ids,
                  std::vector<std::string_view>* pieces = nullptr) const {
     if (id == unk_id_ && byte_fallback_start_id_ != -1) {
       const size_t len = piece.size();
       for (size_t i = 0; i < len; ++i) {
-        ids->push_back(ByteToId(kReverse ? piece[len - 1 - i] : piece[i]));
+        const size_t byte_idx = kReverse ? (len - 1 - i) : i;
+        ids->push_back(ByteToId(piece[byte_idx]));
         if (pieces != nullptr) {
-          pieces->push_back((i == len - 1) ? piece : piece.substr(0, 0));
+          pieces->push_back(byte_idx == len - 1 ? piece : piece.substr(0, 0));
         }
       }
       return;
@@ -958,8 +922,6 @@ class Model {
   DoubleArray prefix_matcher_trie_;
   DoubleArray char_bigram_trie_;
 
-  // Caching these flags avoids per-token FlatBuffer vtable pointer lookups
-  // during decoding and normalization checks.
   int unk_id_ = 0;
   int bos_id_ = -1;
   int eos_id_ = -1;
@@ -972,24 +934,24 @@ class Model {
   const float* scores_ = nullptr;
   const int32_t* int_scores_ = nullptr;
   const signed char* types_ = nullptr;
+  size_t max_piece_len_ = 0;
 
   // `byte_to_id_[x]` (which equals `byte_fallback_start_id_ + x`) stores the
   // actual vocabulary symbol ID for raw byte `x` (0 <= x < 256).
   // If byte fallback is not enabled or not found in the vocabulary,
   // `byte_fallback_start_id_` is set to -1.
   int byte_to_id_[256];
-  // Pre-computed root-node Trie transition positions for ASCII bytes (0..255).
-  uint32_t root_ascii_table_[256];
+  uint32_t root_ascii_table_[256];  // char_bigram_trie_ root transitions.
   int byte_fallback_start_id_ = -1;
-  float score_reset_threshold_ = 100000.0f;
+  size_t linear_merge_max_symbols_ = kLinearMergeMaxSymbols;
+  uint64_t instance_id_ = 0;
 };
 
 Model::Model(std::string_view model_buffer)
-    : status_(StatusCode::kFailedPrecondition) {
+    : status_(StatusCode::kFailedPrecondition),
+      instance_id_(NextModelInstanceId()) {
   status_ = Initialize(model_buffer);
 }
-
-Model::~Model() = default;
 
 StatusCode Model::Initialize(std::string_view model_buffer) {
   if (model_buffer.empty() ||
@@ -1014,22 +976,14 @@ StatusCode Model::Initialize(std::string_view model_buffer) {
   const size_t vocab_size = model_proto_->pieces()->size();
 
   unk_id_ = model_proto_->unk_id();
-  if (unk_id_ < -1 || unk_id_ >= static_cast<int>(vocab_size)) {
-    return StatusCode::kInternal;
-  }
-
   bos_id_ = model_proto_->bos_id();
-  if (bos_id_ < -1 || bos_id_ >= static_cast<int>(vocab_size)) {
-    return StatusCode::kInternal;
-  }
-
   eos_id_ = model_proto_->eos_id();
-  if (eos_id_ < -1 || eos_id_ >= static_cast<int>(vocab_size)) {
-    return StatusCode::kInternal;
-  }
-
   pad_id_ = model_proto_->pad_id();
-  if (pad_id_ < -1 || pad_id_ >= static_cast<int>(vocab_size)) {
+  const auto is_valid_special_id = [&](int id) {
+    return id >= -1 && id < static_cast<int>(vocab_size);
+  };
+  if (!is_valid_special_id(unk_id_) || !is_valid_special_id(bos_id_) ||
+      !is_valid_special_id(eos_id_) || !is_valid_special_id(pad_id_)) {
     return StatusCode::kInternal;
   }
 
@@ -1055,45 +1009,36 @@ StatusCode Model::Initialize(std::string_view model_buffer) {
       model_proto_->char_bigram_trie_blob(), -1,
       /*check_suffix_links=*/true, /*is_optional=*/true, &char_bigram_trie_));
 
-  if (char_bigram_trie_.has_array()) {
-    const auto trie_view = char_bigram_trie_.view();
-    for (int i = 0; i < 256; ++i) {
-      const char c = static_cast<char>(i);
-      root_ascii_table_[i] = trie_view.transition(0U, std::string_view(&c, 1));
-    }
-  } else {
-    for (int i = 0; i < 256; ++i) {
-      root_ascii_table_[i] = DoubleArray::View::kInvalidNodePos;
-    }
+  const bool has_bigrams = char_bigram_trie_.has_array();
+  const auto bigram_view = char_bigram_trie_.view();
+  for (int i = 0; i < 256; ++i) {
+    const char c = static_cast<char>(i);
+    root_ascii_table_[i] =
+        has_bigrams ? bigram_view.transition(0U, std::string_view(&c, 1))
+                    : DoubleArray::View::kInvalidNodePos;
   }
 
+  const auto has_vocab_size = [&](const auto* vector) {
+    return vector != nullptr && vector->size() == vocab_size;
+  };
   if (model_type_ == ModelType_BPE) {
-    if (model_proto_->int_scores() == nullptr ||
-        model_proto_->int_scores()->size() != vocab_size) {
+    if (!has_vocab_size(model_proto_->int_scores())) {
       return StatusCode::kInternal;
     }
     int_scores_ = model_proto_->int_scores()->data();
   } else {
-    if (model_proto_->scores() == nullptr ||
-        model_proto_->scores()->size() != vocab_size) {
-      return StatusCode::kInternal;
-    }
+    if (!has_vocab_size(model_proto_->scores())) return StatusCode::kInternal;
     scores_ = model_proto_->scores()->data();
   }
-
-  if (model_proto_->types() == nullptr ||
-      model_proto_->types()->size() != vocab_size) {
-    return StatusCode::kInternal;
-  }
+  if (!has_vocab_size(model_proto_->types())) return StatusCode::kInternal;
   types_ = model_proto_->types()->data();
-
   if (model_proto_->is_direct_mapping() != nullptr &&
-      model_proto_->is_direct_mapping()->size() != vocab_size) {
+      !has_vocab_size(model_proto_->is_direct_mapping())) {
     return StatusCode::kInternal;
   }
 
-  // Verify 1-to-1 bidirectional consistency between `pieces` and
-  // `pieces_trie_`.
+  // `pieces` and `pieces_trie_` must agree 1-to-1.
+  max_piece_len_ = 0;
   for (size_t i = 0; i < vocab_size; ++i) {
     const auto* piece_obj = model_proto_->pieces()->Get(i);
     if (piece_obj == nullptr || piece_obj->size() > kMaxPieceLength) {
@@ -1105,6 +1050,7 @@ StatusCode Model::Initialize(std::string_view model_buffer) {
         id != static_cast<int>(i)) {
       return StatusCode::kInternal;
     }
+    max_piece_len_ = std::max(max_piece_len_, piece.size());
     if (IsUnused(i)) {
       has_unused_ = true;
     }
@@ -1124,8 +1070,7 @@ StatusCode Model::Initialize(std::string_view model_buffer) {
     return StatusCode::kInternal;
   }
 
-  // Compute unk_score and reject NaN/Inf scores so Viterbi DP stays
-  // well-defined.
+  // unk_score = min normal score - penalty; reject NaN/Inf for the Viterbi DP.
   float min_score = FLT_MAX;
   if (model_type_ != ModelType_BPE) {
     for (int i = 0; i < static_cast<int>(vocab_size); ++i) {
@@ -1141,18 +1086,14 @@ StatusCode Model::Initialize(std::string_view model_buffer) {
   }
   unk_score_ = min_score - kUnkPenalty;
 
-  // Detect byte fallback support ("<0x00>" .. "<0xFF>") and verify contiguous
-  // IDs.
+  // Byte fallback ("<0x00>".."<0xFF>") requires 256 contiguous BYTE ids.
   std::fill(std::begin(byte_to_id_), std::end(byte_to_id_), -1);
-  const std::string first_byte_piece = ByteToPiece(0);
-  const int first_byte_id = pieces_trie_.exact_lookup(first_byte_piece);
-
+  const int first_byte_id = pieces_trie_.exact_lookup(ByteToPiece(0));
   if (first_byte_id >= 0 && first_byte_id < static_cast<int>(vocab_size) &&
       IsByte(first_byte_id)) {
     byte_fallback_start_id_ = first_byte_id;
     for (int i = 0; i < 256; ++i) {
-      const std::string piece = ByteToPiece(i);
-      const int id = pieces_trie_.exact_lookup(piece);
+      const int id = pieces_trie_.exact_lookup(ByteToPiece(i));
       if (id == -1 || id != byte_fallback_start_id_ + i || !IsByte(id)) {
         return StatusCode::kInternal;
       }
@@ -1192,19 +1133,18 @@ void Model::EncodeChunk(std::string_view chunk, std::vector<int>* ids,
                         std::vector<std::string_view>* pieces, float alpha,
                         const FunctionRef<float()>* uniform_sampler) const {
   if (model_type_ == ModelType_BPE) {
-    // O(L) direct mapping shortcut for isolated chunks guaranteed to encode as
-    // a single token.
+    // Direct-mapping shortcut: the chunk is known to encode as one token.
     if (uniform_sampler == nullptr) {
       if (const int id = pieces_trie_.exact_lookup(chunk);
           IsDirectMapping(id)) {
         ids->push_back(id);
-        if (pieces != nullptr) {
-          pieces->push_back(chunk);
-        }
+        if (pieces != nullptr) pieces->push_back(chunk);
         return;
       }
     }
     EncodeBPE(chunk, ids, pieces, alpha, uniform_sampler);
+  } else if (model_type_ == ModelType_MAXMATCH) {
+    EncodeMaxMatch(chunk, ids, pieces, alpha, uniform_sampler);
   } else {
     EncodeUnigram(chunk, ids, pieces, alpha, uniform_sampler);
   }
@@ -1213,21 +1153,15 @@ void Model::EncodeChunk(std::string_view chunk, std::vector<int>* ids,
 void Model::Encode(std::string_view normalized, std::vector<int>* ids,
                    std::vector<std::string_view>* pieces, float alpha,
                    const FunctionRef<float()>* uniform_sampler) const {
-  if (status_ != StatusCode::kOk || normalized.empty()) {
-    return;
-  }
-
-  // Apply character-bigram pre-tokenization only for BPE (reducing O(N log N)
-  // heap merges to O(N log(N/k))), as Unigram Viterbi DP is already O(N).
+  if (status_ != StatusCode::kOk || normalized.empty()) return;
+  // Char-bigram pre-tokenization only pays off for BPE (bounded heap merges);
+  // Unigram Viterbi is already linear.
   if (model_type_ != ModelType_BPE || !char_bigram_trie_.has_array()) {
     EncodeChunk(normalized, ids, pieces, alpha, uniform_sampler);
     return;
   }
-
   PretokenizeAtSafeBoundaries(normalized, [&](std::string_view chunk) {
-    if (!chunk.empty()) {
-      EncodeChunk(chunk, ids, pieces, alpha, uniform_sampler);
-    }
+    if (!chunk.empty()) EncodeChunk(chunk, ids, pieces, alpha, uniform_sampler);
   });
 }
 
@@ -1240,14 +1174,11 @@ StatusCode Model::Normalize(std::string_view input, std::string* normalized,
 StatusCode Model::PretokenizeAtSafeBoundaries(
     std::string_view normalized,
     FunctionRef<void(std::string_view)> receiver) const {
-  if (normalized.empty()) {
-    return StatusCode::kOk;
-  }
+  if (normalized.empty()) return StatusCode::kOk;
   if (!char_bigram_trie_.has_array()) {
     receiver(normalized);
     return StatusCode::kOk;
   }
-
   auto trie = char_bigram_trie_.view();
 
   auto get_root_node_pos = [this, &trie](std::string_view piece) -> uint32_t {
@@ -1261,6 +1192,9 @@ StatusCode Model::PretokenizeAtSafeBoundaries(
   const char* chunk_start = scanner.data();
   std::string_view prev_char = scanner.ConsumeNext();
   uint32_t prev_node_pos = get_root_node_pos(prev_char);
+  bool prev_is_ascii_alpha =
+      prev_char.size() == 1 &&
+      static_cast<unsigned>((prev_char[0] | 0x20) - 'a') <= ('z' - 'a');
 
   while (!scanner.empty()) {
     if (static_cast<unsigned char>(*scanner.data()) < 0x80 &&
@@ -1276,6 +1210,14 @@ StatusCode Model::PretokenizeAtSafeBoundaries(
           (bad_mask == 0) ? 8
                           : static_cast<int>(FirstMatchedByteOffset(bad_mask));
       if (count > 0) {
+        if (!prev_is_ascii_alpha &&
+            (prev_node_pos == DoubleArray::View::kInvalidNodePos ||
+             trie.leaf_value(trie.transition(
+                 prev_node_pos, std::string_view(scanner.data(), 1))) < 0)) {
+          receiver(std::string_view(chunk_start, scanner.data() - chunk_start));
+          chunk_start = scanner.data();
+        }
+        prev_is_ascii_alpha = true;
         scanner.Advance(count);
         prev_node_pos =
             root_ascii_table_[static_cast<unsigned char>(scanner.data()[-1])];
@@ -1299,6 +1241,7 @@ StatusCode Model::PretokenizeAtSafeBoundaries(
       chunk_start = curr_pos;
       prev_node_pos = get_root_node_pos(curr_char);
     }
+    prev_is_ascii_alpha = false;
   }
 
   if (chunk_start < scanner.data()) {
@@ -1311,79 +1254,72 @@ StatusCode Model::PretokenizeAtSafeBoundaries(
 void Model::EncodeUnigram(std::string_view normalized, std::vector<int>* ids,
                           std::vector<std::string_view>* pieces, float alpha,
                           const FunctionRef<float()>* uniform_sampler) const {
-  struct BestPathNode {
+  struct BackPtr {
     int id = -1;
-    float best_path_score = 0;
     int starts_at = -1;
   };
 
   const bool has_sampler = (uniform_sampler != nullptr);
 
-  // Perturb scores with Gumbel(0, 1) noise scaled by `alpha` for stochastic
-  // Unigram sampling (`s + alpha * G`), using std::clamp to avoid log(0).
-  auto add_gumbel = [alpha, uniform_sampler, has_sampler](float s) {
+  // Gumbel-max sampling: `s + alpha * Gumbel(0, 1)`; clamp avoids log(0).
+  auto add_gumbel = [alpha, uniform_sampler, has_sampler](double s) {
     if (!has_sampler) return s;
     const float u = std::clamp((*uniform_sampler)(), 1e-6f, 1.0f - 1e-6f);
-    return s + alpha * (-std::log(-std::log(u)));
+    return s + static_cast<double>(alpha * (-std::log(-std::log(u))));
   };
 
   const int size = normalized.size();
-  const float unk_penalty_score = unk_score();
-  InlineVector<BestPathNode, 128> best_path_ends_at(size + 1);
+  const double unk_penalty_score = unk_score();
+  InlineVector<BackPtr, 128> backptrs(size + 1);
+  const size_t max_len = std::max<size_t>(max_piece_len_, 4);
+  const size_t window = std::bit_ceil(max_len + 1);
+  const size_t mask = window - 1;
+  // Sliding ring buffer of active Viterbi scores, indexed by `pos & mask`.
+  // Scores are accumulated in `double` (53-bit significand) so typical float32
+  // log-probabilities sum without precision loss on long inputs or tie-break
+  // drift across chunk boundaries, eliminating score re-centering.
+  // - Active window: every match is at most `max_len` bytes long, so we only
+  //   ever read or write `[starts_at, starts_at + max_len]`. Since
+  //   `window > max_len`, those positions map to distinct slots.
+  // - Slot reuse: `backptrs` has one entry per byte initialized to
+  //   `starts_at == -1`, so the first visit to any position overwrites its
+  //   reused score slot without reading the old value.
+  // - Short inputs: `window` is sized for the model's longest piece, so when
+  //   the input (`size + 1` positions) is shorter than `window`, capping
+  //   `scores` at `size + 1` avoids allocating or zeroing unused slots. Every
+  //   position satisfies `pos <= size < window`, so `pos & mask` is unchanged
+  //   and stays within `scores.size()`.
+  InlineVector<double, 128> scores(
+      std::min<size_t>(window, static_cast<size_t>(size) + 1), 0.0);
   int starts_at = 0;
-  // Re-center accumulated Viterbi scores when exceeding +/-kScoreResetThreshold
-  // to prevent float32 significand precision loss on long inputs.
-  const float kScoreResetThreshold = score_reset_threshold_;
-  int max_frontier = 0;
   StringScanner scanner(normalized);
   while (starts_at < size) {
-    float best_path_score_till_here =
-        best_path_ends_at[starts_at].best_path_score;
-    if (std::isfinite(best_path_score_till_here) &&
-        (best_path_score_till_here < -kScoreResetThreshold ||
-         best_path_score_till_here > kScoreResetThreshold)) {
-      const float offset = best_path_score_till_here;
-      for (int i = starts_at; i <= max_frontier; ++i) {
-        if (i == starts_at || best_path_ends_at[i].starts_at != -1) {
-          best_path_ends_at[i].best_path_score -= offset;
-        }
+    const double best_score = scores[static_cast<size_t>(starts_at) & mask];
+    auto relax = [&](int end_pos, int id, double score) {
+      BackPtr& dst = backptrs[end_pos];
+      double& dst_score = scores[static_cast<size_t>(end_pos) & mask];
+      const double candidate = add_gumbel(score) + best_score;
+      if (dst.starts_at == -1 || candidate > dst_score) {
+        dst_score = candidate;
+        dst.starts_at = starts_at;
+        dst.id = id;
       }
-      best_path_score_till_here = 0.0f;
-    }
+    };
     bool has_single_node = false;
     const int mblen = static_cast<int>(scanner.NextLen());
     pieces_trie_.common_prefix_lookup(
-        scanner.remaining_view(), [&](int ret, size_t length) {
+        scanner.remaining_view().substr(0, max_piece_len_),
+        [&](int ret, size_t length) {
           if (IsInvisible(ret)) return;
-          const int end_pos = starts_at + static_cast<int>(length);
-          max_frontier = std::max(max_frontier, end_pos);
-          auto& target_node = best_path_ends_at[end_pos];
-          const auto score =
+          const double score =
               IsUserDefined(ret) ? GetUserDefinedScore(length) : GetScore(ret);
-          const auto candidate_best_path_score =
-              add_gumbel(score) + best_path_score_till_here;
-          if (target_node.starts_at == -1 ||
-              candidate_best_path_score > target_node.best_path_score) {
-            target_node.best_path_score = candidate_best_path_score;
-            target_node.starts_at = starts_at;
-            target_node.id = ret;
-          }
+          relax(starts_at + static_cast<int>(length), ret, score);
           if (!has_single_node && length == static_cast<size_t>(mblen)) {
             has_single_node = true;
           }
         });
     if (!has_single_node) {
-      const int end_pos = starts_at + mblen;
-      max_frontier = std::max(max_frontier, end_pos);
-      auto& target_node = best_path_ends_at[end_pos];
-      const auto candidate_best_path_score =
-          add_gumbel(unk_penalty_score) + best_path_score_till_here;
-      if (target_node.starts_at == -1 ||
-          candidate_best_path_score > target_node.best_path_score) {
-        target_node.best_path_score = candidate_best_path_score;
-        target_node.starts_at = starts_at;
-        target_node.id = unk_id_;
-      }
+      relax(starts_at + mblen, unk_id_, unk_penalty_score);
     }
     starts_at += mblen;
     scanner.Advance(mblen);
@@ -1393,7 +1329,7 @@ void Model::EncodeUnigram(std::string_view normalized, std::vector<int>* ids,
   const size_t start_pieces_index = pieces != nullptr ? pieces->size() : 0;
   int ends_at = size;
   while (ends_at > 0) {
-    const auto& node = best_path_ends_at[ends_at];
+    const BackPtr& node = backptrs[ends_at];
     EmitPiece<true>(node.id,
                     normalized.substr(node.starts_at, ends_at - node.starts_at),
                     ids, pieces);
@@ -1407,23 +1343,14 @@ void Model::EncodeUnigram(std::string_view normalized, std::vector<int>* ids,
 
 namespace {
 
-struct SymbolPair {
-  int32_t int_score;  // BPE rank score. large is better.
-  uint32_t left;      // left index of this pair
-  int right;          // right index of this pair
-  unsigned int size;  // length of this piece
-  int id;             // vocabulary token ID of this pair
+// Merge candidate for the adjacent pair (symbols[left], symbols[left].next).
+struct MergeCandidate {
+  int32_t int_score = 0;  // BPE rank score. large is better.
+  int id = -1;            // vocabulary token ID of the merged piece, or -1.
   // Cached Trie node position for the merged symbol piece.
   uint32_t trie_node_pos = DoubleArray::View::kInvalidNodePos;
-};
 
-struct SymbolPairComparator {
-  bool operator()(const SymbolPair& h1, const SymbolPair& h2) const {
-    if (h1.int_score != h2.int_score) {
-      return h1.int_score < h2.int_score;
-    }
-    return h1.left > h2.left;
-  }
+  bool valid() const { return id != -1; }
 };
 
 struct Symbol {
@@ -1437,8 +1364,115 @@ struct Symbol {
   uint32_t trie_node_pos = DoubleArray::View::kInvalidNodePos;
 };
 
-static_assert(sizeof(SymbolPair) <= 24,
-              "SymbolPair size should not exceed 24 bytes without padding.");
+// Agenda for short chunks: one candidate slot per left symbol, best found by a
+// linear scan over live symbols (ties: leftmost, via scan order and strict
+// `>`).
+class LinearAgenda {
+ public:
+  explicit LinearAgenda(const Symbol* symbols) : symbols_(symbols) {}
+
+  // Replaces the candidate for `left`. An invalid candidate removes it.
+  void Update(int left, const MergeCandidate& candidate) {
+    candidates_[left] = candidate;
+  }
+
+  // Pops the best candidate into (`left`, `candidate`). False if empty.
+  bool PopBest(int* left, MergeCandidate* candidate) {
+    // Symbol 0 is never removed, so walking `next` from 0 visits exactly the
+    // live symbols in order.
+    int best = -1;
+    for (int i = 0; i != -1; i = symbols_[i].next) {
+      if (candidates_[i].valid() &&
+          (best == -1 ||
+           candidates_[i].int_score > candidates_[best].int_score)) {
+        best = i;
+      }
+    }
+    if (best == -1) return false;
+    *left = best;
+    *candidate = candidates_[best];
+    candidates_[best].id = -1;
+    return true;
+  }
+
+ private:
+  const Symbol* symbols_;
+  MergeCandidate candidates_[kLinearMergeMaxSymbols];
+};
+
+// Agenda for long chunks: a binary max-heap with lazy invalidation. Entries
+// whose symbols were modified by a prior merge are skipped on pop.
+class HeapAgenda {
+ private:
+  struct SymbolPair {
+    MergeCandidate candidate;
+    uint32_t left;      // left index of this pair
+    int right;          // right index of this pair
+    unsigned int size;  // length of this piece
+  };
+  static_assert(sizeof(SymbolPair) <= 24,
+                "SymbolPair size should not exceed 24 bytes without padding.");
+
+  struct SymbolPairComparator {
+    bool operator()(const SymbolPair& h1, const SymbolPair& h2) const {
+      if (h1.candidate.int_score != h2.candidate.int_score) {
+        return h1.candidate.int_score < h2.candidate.int_score;
+      }
+      return h1.left > h2.left;
+    }
+  };
+
+ public:
+  HeapAgenda(const Symbol* symbols, size_t size) : symbols_(symbols) {
+    agenda_.reserve(size);
+  }
+
+  void Update(int left, const MergeCandidate& candidate) {
+    if (!candidate.valid()) return;
+    const int right = symbols_[left].next;
+    agenda_.push_back(
+        SymbolPair{candidate, static_cast<uint32_t>(left), right,
+                   static_cast<unsigned int>(symbols_[left].piece.size() +
+                                             symbols_[right].piece.size())});
+    if (heapified_) {
+      std::push_heap(agenda_.begin(), agenda_.end(),  // NOLINT
+                     SymbolPairComparator());
+    }
+  }
+
+  bool PopBest(int* left, MergeCandidate* candidate) {
+    if (!heapified_) {
+      // Initial candidates are pushed in bulk; heapify once in O(N).
+      std::make_heap(agenda_.begin(), agenda_.end(),  // NOLINT
+                     SymbolPairComparator());
+      heapified_ = true;
+    }
+    while (!agenda_.empty()) {
+      std::pop_heap(agenda_.begin(), agenda_.end(),  // NOLINT
+                    SymbolPairComparator());
+      const SymbolPair top = agenda_.back();
+      agenda_.pop_back();
+      // O(1) lazy invalidation: a size mismatch means one of the symbols was
+      // modified by a prior merge.
+      const Symbol& l = symbols_[top.left];
+      const Symbol& r = symbols_[top.right];
+      if (l.piece.empty() || r.piece.empty() ||
+          l.piece.size() + r.piece.size() != top.size) {
+        continue;
+      }
+      *left = top.left;
+      *candidate = top.candidate;
+      return true;
+    }
+    return false;
+  }
+
+ private:
+  const Symbol* symbols_;
+  InlineVector<SymbolPair, 64> agenda_;
+  bool heapified_ = false;
+};
+
 static_assert(sizeof(Symbol) <= 32, "Symbol size should not exceed 32 bytes.");
 }  // namespace
 
@@ -1494,133 +1528,103 @@ void Model::EncodeBPE(std::string_view normalized, std::vector<int>* ids,
   // SentencePiece, where later entries overwrite earlier ones.
   std::unique_ptr<std::unordered_map<std::string_view, size_t>> rev_merge;
 
+  const bool has_unused = has_unused_;
+  // Hot loops use a raw pointer so the compiler can keep symbol loads in
+  // registers across agenda updates (no InlinedVector indirection).
+  Symbol* SPM_LITE_RESTRICT syms = symbols.data();
+  const size_t num_symbols = symbols.size();
+
+  // Computes the merge candidate for (syms[left], syms[left].next).
+  // `UNUSED` pieces may merge as intermediate states; their reverse rule is
+  // recorded here (i.e. when the pair is queued, not when it is merged) to
+  // match canonical SentencePiece, where later entries overwrite earlier ones.
+  auto make_candidate = [this, &trie_view, syms, &rev_merge,
+                         has_unused](int left) SPM_LITE_ALWAYS_INLINE {
+    MergeCandidate candidate;
+    const int right = syms[left].next;
+    if (right == -1) return candidate;
+    const Symbol& left_symbol = syms[left];
+    const Symbol& right_symbol = syms[right];
+    if (left_symbol.freeze || right_symbol.freeze) return candidate;
+    const uint32_t node_pos =
+        trie_view.transition(left_symbol.trie_node_pos, right_symbol.piece);
+    if (node_pos == DoubleArray::View::kInvalidNodePos) return candidate;
+    const int id = trie_view.leaf_value(node_pos);
+    if (id == -1 || (has_unused ? IsReservedId(id) : IsInvisible(id))) {
+      return candidate;
+    }
+    if (has_unused && IsUnused(id)) {
+      if (rev_merge == nullptr) {
+        rev_merge =
+            std::make_unique<std::unordered_map<std::string_view, size_t>>();
+      }
+      const std::string_view piece(
+          left_symbol.piece.data(),
+          left_symbol.piece.size() + right_symbol.piece.size());
+      (*rev_merge)[piece] = left_symbol.piece.size();
+    }
+    candidate.id = id;
+    candidate.int_score = GetIntScore(id);
+    candidate.trie_node_pos = node_pos;
+    return candidate;
+  };
+
+  // Greedy merge loop shared by both agenda types: repeatedly merge the
+  // adjacent pair with the largest `int_score` (ties broken by the leftmost
+  // position) until no mergeable pair remains.
+  auto run_merges = [&](auto& agenda) {
+    for (size_t left = 0; left + 1 < num_symbols; ++left) {
+      agenda.Update(left, make_candidate(left));
+    }
+
+    const bool has_sampler = (uniform_sampler != nullptr);
+    int left;
+    MergeCandidate candidate;
+    while (agenda.PopBest(&left, &candidate)) {
+      // BPE-Dropout: a dropped pair stays out of the agenda until one of its
+      // symbols is modified by a neighboring merge.
+      if (has_sampler && (*uniform_sampler)() < alpha) continue;
+
+      Symbol& left_symbol = syms[left];
+      const int right = left_symbol.next;
+      Symbol& right_symbol = syms[right];
+      left_symbol.piece = std::string_view(
+          left_symbol.piece.data(),
+          left_symbol.piece.size() + right_symbol.piece.size());
+      left_symbol.id = candidate.id;
+      left_symbol.trie_node_pos = candidate.trie_node_pos;
+      right_symbol.piece = std::string_view();
+
+      left_symbol.next = right_symbol.next;
+      if (left_symbol.next != -1) {
+        syms[left_symbol.next].prev = left;
+      }
+
+      // Only the merged symbol and its left neighbor have new right-hand pairs.
+      if (left_symbol.prev != -1) {
+        agenda.Update(left_symbol.prev, make_candidate(left_symbol.prev));
+      }
+      agenda.Update(left, make_candidate(left));
+    }
+  };
+
   // BPE-Dropout (Provilkov et al., ACL 2020): `alpha` is the probability (p in
   // [0, 1]) of dropping a merge. When alpha >= 1.0f, 100% of merges are
   // skipped, so we bypass agenda creation and directly output initial symbols.
   if (alpha < 1.0f) {
-    InlineVector<SymbolPair, 64> agenda_vec;
-    agenda_vec.reserve(symbols.size());
-
-    const bool has_unused = has_unused_;
-
-    if (symbols.size() > 1) {
-      for (size_t left = 0; left < symbols.size() - 1; ++left) {
-        const size_t right = left + 1;
-        if (symbols[left].freeze || symbols[right].freeze) continue;
-        const uint32_t node_pos = trie_view.transition(
-            symbols[left].trie_node_pos, symbols[right].piece);
-        if (node_pos == DoubleArray::View::kInvalidNodePos) continue;
-        const int id = trie_view.leaf_value(node_pos);
-        if (id == -1 || (has_unused ? IsReservedId(id) : IsInvisible(id))) {
-          continue;
-        }
-        SymbolPair& h = agenda_vec.emplace_back();
-        h.left = left;
-        h.right = right;
-        h.int_score = GetIntScore(id);
-        h.size = symbols[left].piece.size() + symbols[right].piece.size();
-        h.id = id;
-        h.trie_node_pos = node_pos;
-
-        // Makes `rev_merge` for resegmentation.
-        if (has_unused && IsUnused(id)) {
-          if (rev_merge == nullptr) {
-            rev_merge = std::make_unique<
-                std::unordered_map<std::string_view, size_t>>();
-          }
-          const std::string_view piece(
-              symbols[left].piece.data(),
-              symbols[left].piece.size() + symbols[right].piece.size());
-          (*rev_merge)[piece] = symbols[left].piece.size();
-        }
-      }
-    }
-
-    if (agenda_vec.size() > 1) {
-      std::make_heap(agenda_vec.begin(), agenda_vec.end(),  // NOLINT
-                     SymbolPairComparator());
-    }
-
-    auto MaybeAddNewSymbolPair = [this, &trie_view, &symbols, &agenda_vec,
-                                  &rev_merge, has_unused](int left, int right) {
-      if (left == -1 || right == -1) return;
-      const Symbol& left_symbol = symbols[left];
-      const Symbol& right_symbol = symbols[right];
-      if (left_symbol.freeze || right_symbol.freeze) return;
-      const uint32_t node_pos =
-          trie_view.transition(left_symbol.trie_node_pos, right_symbol.piece);
-      if (node_pos == DoubleArray::View::kInvalidNodePos) return;
-      const int id = trie_view.leaf_value(node_pos);
-      if (id == -1 || (has_unused ? IsReservedId(id) : IsInvisible(id))) {
-        return;
-      }
-      SymbolPair h;
-      h.left = left;
-      h.right = right;
-      h.int_score = GetIntScore(id);
-      h.size = left_symbol.piece.size() + right_symbol.piece.size();
-      h.id = id;
-      h.trie_node_pos = node_pos;
-      agenda_vec.push_back(h);
-      std::push_heap(agenda_vec.begin(), agenda_vec.end(),  // NOLINT
-                     SymbolPairComparator());
-
-      // Makes `rev_merge` for resegmentation.
-      if (has_unused && IsUnused(id)) {
-        if (rev_merge == nullptr) {
-          rev_merge =
-              std::make_unique<std::unordered_map<std::string_view, size_t>>();
-        }
-        const std::string_view piece(
-            left_symbol.piece.data(),
-            left_symbol.piece.size() + right_symbol.piece.size());
-        (*rev_merge)[piece] = left_symbol.piece.size();
-      }
-    };
-
-    const bool has_sampler = (uniform_sampler != nullptr);
-
-    while (!agenda_vec.empty()) {
-      std::pop_heap(agenda_vec.begin(), agenda_vec.end(),  // NOLINT
-                    SymbolPairComparator());
-      SymbolPair top = agenda_vec.back();
-      agenda_vec.pop_back();
-
-      // O(1) lazy invalidation check: if the sum of piece sizes no longer
-      // matches `top.size`, one of the constituent symbols was modified by a
-      // prior merge step, so we discard this stale entry.
-      if (symbols[top.left].piece.empty() || symbols[top.right].piece.empty() ||
-          symbols[top.left].piece.size() + symbols[top.right].piece.size() !=
-              top.size) {
-        continue;
-      }
-
-      if (has_sampler && (*uniform_sampler)() < alpha) {
-        continue;
-      }
-
-      const std::string_view piece(
-          symbols[top.left].piece.data(),
-          symbols[top.left].piece.size() + symbols[top.right].piece.size());
-      symbols[top.left].piece = piece;
-      symbols[top.left].id = top.id;
-      symbols[top.left].trie_node_pos = top.trie_node_pos;
-      symbols[top.right].piece = std::string_view();
-
-      symbols[top.left].next = symbols[top.right].next;
-      if (symbols[top.right].next != -1) {
-        symbols[symbols[top.right].next].prev = top.left;
-      }
-
-      MaybeAddNewSymbolPair(symbols[top.left].prev, top.left);
-      MaybeAddNewSymbolPair(top.left, symbols[top.left].next);
+    if (num_symbols <= linear_merge_max_symbols_) {
+      LinearAgenda agenda(syms);
+      run_merges(agenda);
+    } else {
+      HeapAgenda agenda(syms, num_symbols);
+      run_merges(agenda);
     }
   }
 
   if (rev_merge == nullptr) {
-    for (int index = 0; index != -1; index = symbols[index].next) {
-      if (!symbols[index].piece.empty()) {
-        EmitPiece(symbols[index].id, symbols[index].piece, ids, pieces);
+    for (int index = 0; index != -1; index = syms[index].next) {
+      if (!syms[index].piece.empty()) {
+        EmitPiece(syms[index].id, syms[index].piece, ids, pieces);
       }
     }
     return;
@@ -1645,11 +1649,76 @@ void Model::EncodeBPE(std::string_view normalized, std::vector<int>* ids,
     EmitPiece((id < 0 || IsInvisible(id)) ? unk_id_ : id, w, ids, pieces);
   };
 
-  for (int index = 0; index != -1; index = symbols[index].next) {
-    if (!symbols[index].piece.empty()) {
-      resegment(resegment, symbols[index].piece, symbols[index].id, 0);
+  for (int index = 0; index != -1; index = syms[index].next) {
+    if (!syms[index].piece.empty()) {
+      resegment(resegment, syms[index].piece, syms[index].id, 0);
     }
   }
+}
+
+void Model::EncodeMaxMatch(std::string_view normalized, std::vector<int>* ids,
+                           std::vector<std::string_view>* pieces, float alpha,
+                           const FunctionRef<float()>* uniform_sampler) const {
+  if (normalized.empty()) return;
+
+  const bool has_sampler = (uniform_sampler != nullptr && alpha > 0.0f);
+
+  auto encode_span = [&](std::string_view span) {
+    StringScanner scanner(span);
+    while (!scanner.empty()) {
+      int id = -1;
+      size_t len = 0;
+      const std::string_view rem =
+          scanner.remaining_view().substr(0, max_piece_len_);
+      if (has_sampler) {
+        // MaxMatch-Dropout: always accept the shortest match (`id == -1`) and
+        // accept each longer match independently with probability `1 - alpha`,
+        // yielding P(m_k) = (1 - alpha) * alpha^(n - 1 - k) for k >= 1.
+        pieces_trie_.common_prefix_lookup(rem, [&](int ret, size_t l) {
+          if (IsInvisible(ret)) return;
+          if (id == -1 || (alpha < 1.0f && (*uniform_sampler)() >= alpha)) {
+            id = ret;
+            len = l;
+          }
+        });
+      } else {
+        pieces_trie_.common_prefix_lookup(rem, [&](int ret, size_t l) {
+          if (!IsInvisible(ret)) {
+            id = ret;
+            len = l;
+          }
+        });
+      }
+      if (id == -1) {
+        id = unk_id_;
+        len = scanner.NextLen();
+      }
+      EmitPiece(id, std::string_view(scanner.data(), len), ids, pieces);
+      scanner.Advance(len);
+    }
+  };
+
+  if (!prefix_matcher_trie_.has_array()) {
+    encode_span(normalized);
+    return;
+  }
+
+  // Isolate user-defined symbols so normal matches cannot span across them.
+  StringScanner scanner(normalized);
+  const char* span_start = scanner.data();
+  while (!scanner.empty()) {
+    const auto [ud_id, ud_len] = prefix_matcher_trie_.longest_prefix_lookup(
+        scanner.remaining_view().substr(0, max_piece_len_));
+    if (ud_len > 0 && IsUserDefined(ud_id)) {
+      encode_span(std::string_view(span_start, scanner.data() - span_start));
+      EmitPiece(ud_id, std::string_view(scanner.data(), ud_len), ids, pieces);
+      scanner.Advance(ud_len);
+      span_start = scanner.data();
+    } else {
+      scanner.Advance(scanner.NextLen());
+    }
+  }
+  encode_span(std::string_view(span_start, scanner.data() - span_start));
 }
 
 SentencePieceLiteProcessor::SentencePieceLiteProcessor(
@@ -1675,13 +1744,42 @@ SentencePieceLiteProcessor::~SentencePieceLiteProcessor() = default;
 
 StatusCode SentencePieceLiteProcessor::status() const { return status_; }
 
+uint64_t SentencePieceLiteProcessor::instance_id() const {
+  return model_ ? model_->instance_id() : 0;
+}
+
+namespace {
+// Common argument validation for the public entry points: a loaded model, a
+// non-null output, and an input within `kMaxInputLength`.
+StatusCode CheckArgs(const Model* model, bool has_output, size_t input_size) {
+  if (model == nullptr) return StatusCode::kFailedPrecondition;
+  if (!has_output || input_size > kMaxInputLength) {
+    return StatusCode::kInvalidArgument;
+  }
+  return StatusCode::kOk;
+}
+
+template <typename EncodeFunc>
+StatusCode EncodeNormalizedHelper(const Model* model,
+                                  std::string_view normalized,
+                                  std::vector<int>* ids,
+                                  std::vector<std::string_view>* pieces,
+                                  EncodeFunc&& encode_func) {
+  LITE_RETURN_IF_ERROR(CheckArgs(model, ids != nullptr, normalized.size()));
+  ids->clear();
+  if (pieces != nullptr) pieces->clear();
+  if (normalized.empty()) return StatusCode::kOk;
+
+  encode_func();
+  return StatusCode::kOk;
+}
+}  // namespace
+
 StatusCode SentencePieceLiteProcessor::Normalize(
     std::string_view input, std::string* output,
     std::vector<size_t>* offset) const {
-  if (model_ == nullptr) return StatusCode::kFailedPrecondition;
-  if (output == nullptr || input.size() > kMaxInputLength) {
-    return StatusCode::kInvalidArgument;
-  }
+  LITE_RETURN_IF_ERROR(
+      CheckArgs(model_.get(), output != nullptr, input.size()));
   return model_->Normalize(input, output, offset);
 }
 
@@ -1700,28 +1798,6 @@ StatusCode SentencePieceLiteProcessor::Encode(std::string_view input,
   LITE_RETURN_IF_ERROR(Normalize(input, &normalized));
   return EncodeNormalized(normalized, ids);
 }
-
-namespace {
-template <typename EncodeFunc>
-StatusCode EncodeNormalizedHelper(const Model* model,
-                                  std::string_view normalized,
-                                  std::vector<int>* ids,
-                                  std::vector<std::string_view>* pieces,
-                                  EncodeFunc&& encode_func) {
-  if (model == nullptr) {
-    return StatusCode::kFailedPrecondition;
-  }
-  if (normalized.size() > kMaxInputLength || ids == nullptr) {
-    return StatusCode::kInvalidArgument;
-  }
-  ids->clear();
-  if (pieces != nullptr) pieces->clear();
-  if (normalized.empty()) return StatusCode::kOk;
-
-  encode_func();
-  return StatusCode::kOk;
-}
-}  // namespace
 
 StatusCode SentencePieceLiteProcessor::EncodeNormalized(
     std::string_view normalized, std::vector<int>* ids,
@@ -1746,38 +1822,27 @@ StatusCode SentencePieceLiteProcessor::SampleNormalized(
   if (alpha < 0.0f || !std::isfinite(alpha)) {
     return StatusCode::kInvalidArgument;
   }
+  const FunctionRef<float()>* sampler_ptr =
+      (alpha == 0.0f) ? nullptr : &uniform_sampler;
   return EncodeNormalizedHelper(model_.get(), normalized, ids, pieces, [&] {
-    model_->Encode(normalized, ids, pieces, alpha, &uniform_sampler);
+    model_->Encode(normalized, ids, pieces, alpha, sampler_ptr);
   });
 }
 
 StatusCode SentencePieceLiteProcessor::PretokenizeAtSafeBoundaries(
     std::string_view normalized,
     FunctionRef<void(std::string_view)> receiver) const {
-  if (model_ == nullptr) {
-    return StatusCode::kFailedPrecondition;
-  }
-  if (normalized.size() > kMaxInputLength) {
-    return StatusCode::kInvalidArgument;
-  }
+  LITE_RETURN_IF_ERROR(CheckArgs(model_.get(), true, normalized.size()));
   return model_->PretokenizeAtSafeBoundaries(normalized, receiver);
 }
 
 StatusCode SentencePieceLiteProcessor::Decode(
     Span<const int> ids, std::string* output,
     std::vector<std::string_view>* pieces) const {
-  if (model_ == nullptr) {
-    return StatusCode::kFailedPrecondition;
-  }
-  if (output == nullptr || ids.size() > kMaxInputLength) {
-    return StatusCode::kInvalidArgument;
-  }
+  LITE_RETURN_IF_ERROR(CheckArgs(model_.get(), output != nullptr, ids.size()));
   output->clear();
   output->reserve(ids.size());
-  if (pieces != nullptr) {
-    pieces->clear();
-    pieces->resize(ids.size(), std::string_view());
-  }
+  if (pieces != nullptr) pieces->assign(ids.size(), std::string_view());
 
   // Store temporary byte offsets in pieces->data() via reinterpret_cast to
   // avoid heap allocations and resolve them to string_views after decoding.
@@ -1840,9 +1905,7 @@ StatusCode SentencePieceLiteProcessor::Decode(
     const int id = ids[i];
     if (id < 0 || id >= vocab_size) {
       output->clear();
-      if (pieces != nullptr) {
-        pieces->clear();
-      }
+      if (pieces != nullptr) pieces->clear();
       return StatusCode::kOutOfRange;
     }
     if (model_->IsUnknown(id)) {
@@ -1893,11 +1956,16 @@ StatusCode SentencePieceLiteProcessor::Decode(
         output->push_back(' ');
         piece_view.remove_prefix(kSpaceSymbol.size());
       }
-      if (!has_internal_space_symbol) {
-        output->append(piece_view.data(), piece_view.size());
-      } else {
-        ReplaceAll(piece_view, kSpaceSymbol, " ", output);
+      if (has_internal_space_symbol) {
+        // Replace internal U+2581 with ' '.
+        size_t pos;
+        while ((pos = piece_view.find(kSpaceSymbol)) != piece_view.npos) {
+          output->append(piece_view.data(), pos);
+          output->push_back(' ');
+          piece_view.remove_prefix(pos + kSpaceSymbol.size());
+        }
       }
+      output->append(piece_view.data(), piece_view.size());
       set_offset(i, begin_pos, output->size());
     }
   }
@@ -1960,9 +2028,9 @@ int SentencePieceLiteProcessor::piece_type(int id) const {
   return model_->piece_type(id);
 }
 
-void SentencePieceLiteProcessor::SetScoreResetThresholdForTesting(
-    float threshold) {
-  if (model_) model_->SetScoreResetThresholdForTesting(threshold);
+void SentencePieceLiteProcessor::SetLinearMergeMaxSymbolsForTesting(
+    size_t max_symbols) {
+  if (model_) model_->SetLinearMergeMaxSymbolsForTesting(max_symbols);
 }
 
 }  // namespace sentencepiece::lite

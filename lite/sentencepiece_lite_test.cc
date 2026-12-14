@@ -733,19 +733,37 @@ TEST(SentencePieceModelConvertersTest, RejectTooLongPiece) {
 }
 
 TEST(SentencePieceModelConvertersTest, RejectOutOfBoundsUnkId) {
-  ::sentencepiece::ModelProto proto;
-  auto* trainer_spec = proto.mutable_trainer_spec();
-  trainer_spec->set_model_type(::sentencepiece::TrainerSpec::UNIGRAM);
-  trainer_spec->set_unk_id(5);
+  auto status_or = ::sentencepiece::lite::ToFlatbuffer(MinimalUnigramProto());
+  ASSERT_TRUE(status_or.ok()) << status_or.status();
 
-  auto* p0 = proto.add_pieces();
-  p0->set_piece("<unk>");
-  p0->set_type(::sentencepiece::ModelProto::SentencePiece::UNKNOWN);
+  std::unique_ptr<::sentencepiece::lite::ModelProtoT> unpacked(
+      ::sentencepiece::lite::GetModelProto(status_or->data())->UnPack());
+  unpacked->unk_id = 5;
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(
+      ::sentencepiece::lite::ModelProto::Pack(builder, unpacked.get()));
+  std::string mutated(reinterpret_cast<const char*>(builder.GetBufferPointer()),
+                      builder.GetSize());
+  ::sentencepiece::lite::SentencePieceLiteProcessor processor(mutated);
+  EXPECT_EQ(processor.status(), ::sentencepiece::lite::StatusCode::kInternal);
+}
 
+TEST(SentencePieceModelConvertersTest, RejectDuplicateUnknownPiece) {
+  ::sentencepiece::ModelProto dup_unk = MinimalUnigramProto();
+  auto* extra_unk = dup_unk.add_pieces();
+  extra_unk->set_piece("<unk2>");
+  extra_unk->set_type(::sentencepiece::ModelProto::SentencePiece::UNKNOWN);
+  auto dup_status = ::sentencepiece::lite::ToFlatbuffer(dup_unk);
+  EXPECT_FALSE(dup_status.ok());
+  EXPECT_EQ(dup_status.status().code(), absl::StatusCode::kInvalidArgument);
+}
+
+TEST(SentencePieceModelConvertersTest, RejectDenormalizerSpec) {
+  ::sentencepiece::ModelProto proto = MinimalUnigramProto();
+  proto.mutable_denormalizer_spec()->set_precompiled_charsmap("nonempty");
   auto status_or = ::sentencepiece::lite::ToFlatbuffer(proto);
-  ASSERT_TRUE(status_or.ok());
-  ::sentencepiece::lite::SentencePieceLiteProcessor processor(*status_or);
-  EXPECT_NE(processor.status(), ::sentencepiece::lite::StatusCode::kOk);
+  EXPECT_FALSE(status_or.ok());
+  EXPECT_EQ(status_or.status().code(), absl::StatusCode::kInvalidArgument);
 }
 
 TEST(SentencePieceModelConvertersTest, SpecialIdsExtractionAndControlCheck) {
@@ -1056,6 +1074,11 @@ TEST(SentencePieceModelConvertersTest, LongestPrefixLookupRegressionTest) {
   trainer_spec->set_model_type(::sentencepiece::TrainerSpec::BPE);
   trainer_spec->set_unk_id(0);
 
+  auto* normalizer_spec = proto.mutable_normalizer_spec();
+  normalizer_spec->set_add_dummy_prefix(false);
+  normalizer_spec->set_remove_extra_whitespaces(false);
+  normalizer_spec->set_escape_whitespaces(false);
+
   auto* piece_unk = proto.add_pieces();
   piece_unk->set_piece("<unk>");
   piece_unk->set_type(::sentencepiece::ModelProto::SentencePiece::UNKNOWN);
@@ -1150,33 +1173,113 @@ TEST(SentencePieceModelConvertersTest, StrictBigramPreTokenizationTest) {
   EXPECT_FALSE(ids.empty());
 }
 
-// Verifies that Viterbi score re-centering (subtracting an offset from active
-// hypotheses when cumulative log-prob exceeds a threshold to prevent underflow)
-// preserves relative path scores. Even when threshold is lowered to 1.0f to
-// trigger frequent resets, resulting token IDs must remain 100% invariant.
-TEST_P(SentencePieceLiteTest, ScoreRecenteringThresholdInvariance) {
-  if (GetParam() != "unigram") return;
+TEST(SentencePieceLiteUnigramPrecisionTest,
+     PreservesSmallScoreMarginsOnLongPrefix) {
+  ::sentencepiece::ModelProto proto;
+  auto* trainer_spec = proto.mutable_trainer_spec();
+  trainer_spec->set_model_type(::sentencepiece::TrainerSpec::UNIGRAM);
+  trainer_spec->set_unk_id(0);
 
-  const std::string input =
-      "I saw a girl with a telescope. "
-      "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do "
-      "eiusmod tempor incididunt ut labore et dolore magna aliqua. "
-      "吾輩は猫である。名前はまだ無い。どこで生れたかとんと見当がつかぬ。";
+  auto* normalizer_spec = proto.mutable_normalizer_spec();
+  normalizer_spec->set_name("identity");
+  normalizer_spec->set_add_dummy_prefix(false);
+  normalizer_spec->set_remove_extra_whitespaces(false);
+  normalizer_spec->set_escape_whitespaces(false);
 
-  std::vector<int> baseline_ids;
-  ASSERT_EQ(lite_processor_->Encode(input, &baseline_ids), StatusCode::kOk);
-  EXPECT_FALSE(baseline_ids.empty());
+  auto add_piece = [&proto](
+                       std::string_view piece, float score,
+                       ::sentencepiece::ModelProto::SentencePiece::Type type =
+                           ::sentencepiece::ModelProto::SentencePiece::NORMAL) {
+    auto* p = proto.add_pieces();
+    p->set_piece(piece.data(), piece.size());
+    p->set_score(score);
+    p->set_type(type);
+  };
+  add_piece("<unk>", 0.0f,
+            ::sentencepiece::ModelProto::SentencePiece::UNKNOWN);  // 0
+  add_piece("p", -10000.0f);                                       // 1
+  add_piece("a", -10.0f);                                          // 2
+  add_piece("b", -10.0f);                                          // 3
+  add_piece("c", -9.998f);                                         // 4
+  add_piece("ab", -9.998f);                                        // 5
+  add_piece("bc", -10.0f);                                         // 6
 
-  for (float threshold : {1.0f, 2.5f, 5.0f, 10.0f, 50.0f, 100.0f, 500.0f,
-                          1000.0f, 10000.0f, 100000.0f}) {
-    lite_processor_->SetScoreResetThresholdForTesting(threshold);
-    std::vector<int> test_ids;
-    EXPECT_EQ(lite_processor_->Encode(input, &test_ids), StatusCode::kOk)
-        << "Failed at threshold: " << threshold;
-    EXPECT_EQ(test_ids, baseline_ids)
-        << "Token ID divergence at threshold: " << threshold;
+  auto fbs_or = ::sentencepiece::lite::ToFlatbuffer(proto);
+  ASSERT_TRUE(fbs_or.ok()) << fbs_or.status();
+  SentencePieceLiteProcessor processor(*fbs_or);
+  ASSERT_EQ(processor.status(), StatusCode::kOk);
+
+  // "ab" + "c" (-19.996) beats "a" + "bc" (-20.000) by 0.004 regardless of
+  // prefix magnitude.
+  for (size_t prefix_len : {size_t{0}, size_t{8}, size_t{20}}) {
+    std::string input(prefix_len, 'p');
+    input += "abc";
+    std::vector<int> ids;
+    ASSERT_EQ(processor.Encode(input, &ids), StatusCode::kOk);
+    std::vector<int> expected(prefix_len, 1);
+    expected.push_back(5);
+    expected.push_back(4);
+    EXPECT_EQ(ids, expected) << "prefix_len=" << prefix_len;
   }
-  lite_processor_->SetScoreResetThresholdForTesting(100000.0f);
+}
+
+TEST(SentencePieceLiteUnigramRingBufferTest, LongPieceAndRingWrapAround) {
+  ::sentencepiece::ModelProto proto;
+  auto* trainer_spec = proto.mutable_trainer_spec();
+  trainer_spec->set_model_type(::sentencepiece::TrainerSpec::UNIGRAM);
+  trainer_spec->set_unk_id(0);
+
+  auto* normalizer_spec = proto.mutable_normalizer_spec();
+  normalizer_spec->set_add_dummy_prefix(false);
+  normalizer_spec->set_remove_extra_whitespaces(false);
+  normalizer_spec->set_escape_whitespaces(false);
+
+  auto add_piece = [&proto](
+                       std::string_view piece, float score,
+                       ::sentencepiece::ModelProto::SentencePiece::Type type =
+                           ::sentencepiece::ModelProto::SentencePiece::NORMAL) {
+    auto* p = proto.add_pieces();
+    p->set_piece(piece.data(), piece.size());
+    p->set_score(score);
+    p->set_type(type);
+  };
+  add_piece("<unk>", 0.0f,
+            ::sentencepiece::ModelProto::SentencePiece::UNKNOWN);  // 0
+  add_piece("a", -5.0f);                                           // 1
+  add_piece("b", -5.0f);                                           // 2
+  // 200-byte piece forces heap-backed score ring (window = 256 > inline 128).
+  const std::string long_piece(200, 'a');
+  add_piece(long_piece, -1.0f);  // 3
+  add_piece("ba", -2.0f);        // 4
+
+  auto fbs_or = ::sentencepiece::lite::ToFlatbuffer(proto);
+  ASSERT_TRUE(fbs_or.ok()) << fbs_or.status();
+  SentencePieceLiteProcessor processor(*fbs_or);
+  ASSERT_EQ(processor.status(), StatusCode::kOk);
+
+  // Short input exercises the clamped `size + 1 < window` allocation path.
+  {
+    std::vector<int> ids;
+    ASSERT_EQ(processor.Encode("ba", &ids), StatusCode::kOk);
+    EXPECT_EQ(ids, std::vector<int>({4}));
+  }
+
+  // Input > 1000 bytes wraps the 256-slot score ring multiple times while
+  // combining long matches, short overlapping matches, and OOV chars.
+  std::string input;
+  std::vector<int> expected;
+  for (int i = 0; i < 5; ++i) {
+    input += "ba";
+    expected.push_back(4);
+    input += long_piece;
+    expected.push_back(3);
+    input += "z";
+    expected.push_back(0);
+  }
+
+  std::vector<int> ids;
+  ASSERT_EQ(processor.Encode(input, &ids), StatusCode::kOk);
+  EXPECT_EQ(ids, expected);
 }
 
 TEST_P(SentencePieceLiteTest, SampleNormalizedTest) {
@@ -1233,6 +1336,170 @@ TEST_P(SentencePieceLiteTest, SampleNormalizedTest) {
     EXPECT_EQ(lite_processor_->SampleNormalized(normalized, -0.1f,
                                                 uniform_sampler, &invalid_ids),
               StatusCode::kInvalidArgument);
+  }
+}
+
+// BPE uses a linear-scan agenda for chunks with up to 16 initial symbols and a
+// binary heap beyond that. Both agendas must produce identical segmentations
+// (deterministic and BPE-dropout), including at the 16/17-symbol boundary.
+TEST_P(SentencePieceLiteTest, BpeLinearAndHeapAgendasAreEquivalent) {
+  // Chunks of 1..40 symbols around the agenda threshold, plus a few real
+  // words. Inputs are single pre-tokenized chunks, so they are fed to
+  // EncodeNormalizedChunk directly; EncodeNormalized covers the full path.
+  std::vector<std::string> inputs = {
+      "a",           "ab",       "the",   "hello",
+      "▁hello",      "▁Wagahai", "▁neko", "吾輩は猫である",
+      "▁ユニコード", "▁test."};
+  const std::string alphabet = "abcdefghijklmnopqrstuvwxyz";
+  for (int n = 1; n <= 40; ++n) {
+    std::string s;
+    for (int i = 0; i < n; ++i) s += alphabet[(i * 7) % alphabet.size()];
+    inputs.push_back(s);
+    inputs.push_back("▁" + s);
+  }
+
+  // Deterministic sampler shared by both runs: reseeded before each call so
+  // the two agendas observe the same random sequence.
+  uint64_t state = 0;
+  auto uniform_sampler = [&state]() -> float {
+    state = state * 6364136223846793005ULL + 1ULL;
+    return static_cast<float>((state >> 33) & 0x7FFFFFFF) /
+           static_cast<float>(0x80000000ULL);
+  };
+
+  struct Result {
+    std::vector<int> chunk_ids, full_ids, sample_ids;
+    std::vector<std::string_view> chunk_pieces, full_pieces, sample_pieces;
+  };
+  auto run = [&](std::string_view input) {
+    Result r;
+    EXPECT_EQ(lite_processor_->EncodeNormalizedChunk(input, &r.chunk_ids,
+                                                     &r.chunk_pieces),
+              StatusCode::kOk);
+    EXPECT_EQ(
+        lite_processor_->EncodeNormalized(input, &r.full_ids, &r.full_pieces),
+        StatusCode::kOk);
+    state = 987654321;
+    EXPECT_EQ(
+        lite_processor_->SampleNormalized(input, 0.3f, uniform_sampler,
+                                          &r.sample_ids, &r.sample_pieces),
+        StatusCode::kOk);
+    return r;
+  };
+
+  for (const auto& input : inputs) {
+    SCOPED_TRACE(input);
+    // Default threshold (16): linear agenda for short chunks.
+    lite_processor_->SetLinearMergeMaxSymbolsForTesting(16);
+    const Result linear = run(input);
+    // Threshold 0: heap agenda for every chunk.
+    lite_processor_->SetLinearMergeMaxSymbolsForTesting(0);
+    const Result heap = run(input);
+    lite_processor_->SetLinearMergeMaxSymbolsForTesting(16);
+
+    EXPECT_EQ(linear.chunk_ids, heap.chunk_ids);
+    EXPECT_EQ(linear.chunk_pieces, heap.chunk_pieces);
+    EXPECT_EQ(linear.full_ids, heap.full_ids);
+    EXPECT_EQ(linear.full_pieces, heap.full_pieces);
+    EXPECT_EQ(linear.sample_ids, heap.sample_ids);
+    EXPECT_EQ(linear.sample_pieces, heap.sample_pieces);
+  }
+}
+
+// Same equivalence check on a synthetic BPE vocabulary with UNUSED pieces.
+// Every string over {a,b,c} of length <= 4 is a piece and one third of the
+// multi-character pieces are UNUSED, so the same UNUSED piece is queued via
+// several different splits and the "last queued split wins" `rev_merge`
+// semantics must match between the two agendas as well.
+TEST(SentencePieceLiteTest, BpeLinearAndHeapAgendasAreEquivalentWithUnused) {
+  ::sentencepiece::ModelProto model_proto;
+  model_proto.mutable_trainer_spec()->set_model_type(
+      ::sentencepiece::TrainerSpec::BPE);
+  model_proto.mutable_trainer_spec()->set_unk_id(0);
+  auto add_piece = [&model_proto](
+                       std::string_view piece, float score,
+                       ::sentencepiece::ModelProto::SentencePiece::Type type =
+                           ::sentencepiece::ModelProto::SentencePiece::NORMAL) {
+    auto* p = model_proto.add_pieces();
+    p->set_piece(piece.data(), piece.size());
+    p->set_score(score);
+    p->set_type(type);
+  };
+  add_piece("<unk>", 0.0f, ::sentencepiece::ModelProto::SentencePiece::UNKNOWN);
+
+  uint64_t state = 42;
+  auto next_random = [&state]() -> uint32_t {
+    state = state * 6364136223846793005ULL + 1ULL;
+    return static_cast<uint32_t>(state >> 33);
+  };
+  const std::string alphabet = "abc";
+  std::vector<std::string> pieces = {""};
+  for (int len = 1; len <= 4; ++len) {
+    std::vector<std::string> longer;
+    for (const auto& prefix : pieces) {
+      if (prefix.size() != static_cast<size_t>(len - 1)) continue;
+      for (char c : alphabet) longer.push_back(prefix + c);
+    }
+    for (const auto& piece : longer) {
+      // Distinct scores so merge ranks are a strict total order.
+      const float score = -static_cast<float>(next_random() % 100000) / 10.0f;
+      const bool unused = piece.size() >= 2 && next_random() % 3 == 0;
+      add_piece(piece, score,
+                unused ? ::sentencepiece::ModelProto::SentencePiece::UNUSED
+                       : ::sentencepiece::ModelProto::SentencePiece::NORMAL);
+    }
+    pieces.insert(pieces.end(), longer.begin(), longer.end());
+  }
+
+  auto status_or = ToFlatbuffer(model_proto);
+  ASSERT_TRUE(status_or.ok()) << status_or.status();
+  SentencePieceLiteProcessor processor(*status_or);
+  ASSERT_EQ(processor.status(), StatusCode::kOk);
+
+  uint64_t sampler_state = 0;
+  auto uniform_sampler = [&sampler_state]() -> float {
+    sampler_state = sampler_state * 6364136223846793005ULL + 1ULL;
+    return static_cast<float>((sampler_state >> 33) & 0x7FFFFFFF) /
+           static_cast<float>(0x80000000ULL);
+  };
+  struct Result {
+    std::vector<int> ids, sample_ids;
+    std::vector<std::string_view> pieces, sample_pieces;
+  };
+  auto run = [&](std::string_view input) {
+    Result r;
+    EXPECT_EQ(processor.EncodeNormalizedChunk(input, &r.ids, &r.pieces),
+              StatusCode::kOk);
+    sampler_state = 987654321;
+    EXPECT_EQ(processor.SampleNormalized(input, 0.3f, uniform_sampler,
+                                         &r.sample_ids, &r.sample_pieces),
+              StatusCode::kOk);
+    return r;
+  };
+
+  for (int trial = 0; trial < 200; ++trial) {
+    std::string input;
+    const int length = 1 + next_random() % 40;
+    for (int i = 0; i < length; ++i) input += alphabet[next_random() % 3];
+    SCOPED_TRACE(input);
+
+    processor.SetLinearMergeMaxSymbolsForTesting(16);
+    const Result linear = run(input);
+    processor.SetLinearMergeMaxSymbolsForTesting(0);
+    const Result heap = run(input);
+
+    EXPECT_EQ(linear.ids, heap.ids);
+    EXPECT_EQ(linear.pieces, heap.pieces);
+    EXPECT_EQ(linear.sample_ids, heap.sample_ids);
+    EXPECT_EQ(linear.sample_pieces, heap.sample_pieces);
+    // Sanity: the segmentation covers the input and never emits UNUSED ids.
+    std::string joined;
+    for (auto piece : linear.pieces) joined.append(piece.data(), piece.size());
+    EXPECT_EQ(joined, input);
+    for (int id : linear.ids) {
+      EXPECT_NE(processor.piece_type(id),
+                static_cast<int>(::sentencepiece::lite::PieceType_UNUSED));
+    }
   }
 }
 
@@ -2368,6 +2635,311 @@ TEST(SentencePieceLiteTest, BpeUnusedRepeatedOccurrencePiecesStayInBounds) {
       EXPECT_EQ(pieces[i].size(), 1U) << "at index " << i;
     }
   }
+}
+
+TEST(SentencePieceLiteTest, SampleNormalizedZeroAlphaSkipsSampler) {
+  for (const auto model_type : {::sentencepiece::TrainerSpec::UNIGRAM,
+                                ::sentencepiece::TrainerSpec::BPE}) {
+    ::sentencepiece::ModelProto proto;
+    auto* trainer_spec = proto.mutable_trainer_spec();
+    trainer_spec->set_model_type(model_type);
+    trainer_spec->set_unk_id(0);
+
+    auto add_piece =
+        [&proto](std::string_view piece, float score,
+                 ::sentencepiece::ModelProto::SentencePiece::Type type =
+                     ::sentencepiece::ModelProto::SentencePiece::NORMAL) {
+          auto* p = proto.add_pieces();
+          p->set_piece(piece.data(), piece.size());
+          p->set_score(score);
+          p->set_type(type);
+        };
+    add_piece("<unk>", 0.0f,
+              ::sentencepiece::ModelProto::SentencePiece::UNKNOWN);
+    add_piece("a", -1.0f);
+    add_piece("b", -1.0f);
+    add_piece("ab", -0.5f);
+    if (model_type == ::sentencepiece::TrainerSpec::BPE) {
+      proto.mutable_pieces(3)->set_score(0.0f);
+    }
+
+    auto status_or = ToFlatbuffer(proto);
+    ASSERT_TRUE(status_or.ok()) << status_or.status();
+    SentencePieceLiteProcessor processor(*status_or);
+    ASSERT_EQ(processor.status(), StatusCode::kOk);
+
+    std::vector<int> det_ids;
+    ASSERT_EQ(processor.EncodeNormalized("ab", &det_ids), StatusCode::kOk);
+
+    int calls = 0;
+    std::vector<int> sampled_ids;
+    ASSERT_EQ(processor.SampleNormalized(
+                  "ab", 0.0f,
+                  [&calls]() {
+                    ++calls;
+                    return std::numeric_limits<float>::quiet_NaN();
+                  },
+                  &sampled_ids),
+              StatusCode::kOk);
+    EXPECT_EQ(calls, 0);
+    EXPECT_EQ(sampled_ids, det_ids);
+  }
+}
+
+TEST(SentencePieceLiteTest,
+     PretokenizeAtSafeBoundariesPreservesBoundaryBeforeAsciiLetters) {
+  ::sentencepiece::ModelProto model_proto;
+  auto* trainer_spec = model_proto.mutable_trainer_spec();
+  trainer_spec->set_model_type(::sentencepiece::TrainerSpec::BPE);
+  trainer_spec->set_unk_id(0);
+
+  auto add_piece = [&model_proto](
+                       std::string_view piece, float score,
+                       ::sentencepiece::ModelProto::SentencePiece::Type type =
+                           ::sentencepiece::ModelProto::SentencePiece::NORMAL) {
+    auto* p = model_proto.add_pieces();
+    p->set_piece(piece.data(), piece.size());
+    p->set_score(score);
+    p->set_type(type);
+  };
+  add_piece("<unk>", 0.0f, ::sentencepiece::ModelProto::SentencePiece::UNKNOWN);
+  add_piece(".", 0.0f);
+  add_piece("a", 0.0f);
+  add_piece("abcdefghi", -1.0f);
+
+  auto status_or = ToFlatbuffer(model_proto);
+  ASSERT_TRUE(status_or.ok()) << status_or.status();
+  SentencePieceLiteProcessor processor(*status_or);
+  ASSERT_EQ(processor.status(), StatusCode::kOk);
+
+  std::vector<std::string_view> chunks7;
+  ASSERT_EQ(processor.PretokenizeAtSafeBoundaries(".abcdefg", &chunks7),
+            StatusCode::kOk);
+  EXPECT_EQ(chunks7, (std::vector<std::string_view>{".", "abcdefg"}));
+
+  std::vector<std::string_view> chunks8;
+  ASSERT_EQ(processor.PretokenizeAtSafeBoundaries(".abcdefgh", &chunks8),
+            StatusCode::kOk);
+  EXPECT_EQ(chunks8, (std::vector<std::string_view>{".", "abcdefgh"}));
+
+  std::vector<std::string_view> chunks9;
+  ASSERT_EQ(processor.PretokenizeAtSafeBoundaries(".abcdefghi", &chunks9),
+            StatusCode::kOk);
+  EXPECT_EQ(chunks9, (std::vector<std::string_view>{".", "abcdefghi"}));
+
+  std::vector<std::string_view> chunks_short_word;
+  ASSERT_EQ(
+      processor.PretokenizeAtSafeBoundaries(".a........", &chunks_short_word),
+      StatusCode::kOk);
+  EXPECT_EQ(chunks_short_word,
+            (std::vector<std::string_view>{".", "a", ".", ".", ".", ".", ".",
+                                           ".", ".", "."}));
+}
+
+::sentencepiece::ModelProto BuildMaxMatchProto(
+    const std::vector<std::pair<
+        std::string_view, ::sentencepiece::ModelProto::SentencePiece::Type>>&
+        pieces,
+    ::sentencepiece::TrainerSpec::ModelType model_type =
+        ::sentencepiece::TrainerSpec::UNIGRAM,
+    bool byte_fallback = false) {
+  ::sentencepiece::ModelProto proto;
+  auto* trainer_spec = proto.mutable_trainer_spec();
+  trainer_spec->set_model_type(model_type);
+  trainer_spec->set_unk_id(0);
+  trainer_spec->set_byte_fallback(byte_fallback);
+
+  auto* normalizer_spec = proto.mutable_normalizer_spec();
+  normalizer_spec->set_name("identity");
+  normalizer_spec->set_add_dummy_prefix(false);
+
+  using SP = ::sentencepiece::ModelProto::SentencePiece;
+  auto add = [&](std::string_view piece, SP::Type type) {
+    auto* sp = proto.add_pieces();
+    sp->set_piece(piece.data(), piece.size());
+    sp->set_type(type);
+  };
+  add("<unk>", SP::UNKNOWN);
+  add("<s>", SP::CONTROL);
+  add("</s>", SP::CONTROL);
+  for (const auto& [piece, type] : pieces) add(piece, type);
+  if (byte_fallback) {
+    for (int i = 0; i < 256; ++i) {
+      char buf[16];
+      std::snprintf(buf, sizeof(buf), "<0x%02X>", i);
+      add(buf, SP::BYTE);
+    }
+  }
+  return proto;
+}
+
+SentencePieceLiteProcessor MakeMaxMatchProcessor(
+    const ::sentencepiece::ModelProto& proto) {
+  ConverterOptions options;
+  options.temporary_enable_maxmatch = true;
+  auto fb_or = ToFlatbuffer(proto, options);
+  if (!fb_or.ok()) {
+    ADD_FAILURE() << fb_or.status();
+    return SentencePieceLiteProcessor(std::string_view());
+  }
+  return SentencePieceLiteProcessor(
+      std::make_shared<std::string>(std::move(*fb_or)));
+}
+
+TEST(SentencePieceLiteMaxMatchTest, BasicMaxMatchTest) {
+  using SP = ::sentencepiece::ModelProto::SentencePiece;
+  const auto proto = BuildMaxMatchProto({{"a", SP::NORMAL},
+                                         {"b", SP::NORMAL},
+                                         {"c", SP::NORMAL},
+                                         {"ab", SP::NORMAL},
+                                         {"bc", SP::NORMAL}});
+
+  // Without temporary_enable_maxmatch = true, it converts as UNIGRAM.
+  {
+    auto fb_or = ToFlatbuffer(proto);
+    ASSERT_TRUE(fb_or.ok()) << fb_or.status();
+    EXPECT_EQ(GetModelProto(fb_or->data())->model_type(), ModelType_UNIGRAM);
+    EXPECT_EQ(SentencePieceLiteProcessor(*fb_or).status(), StatusCode::kOk);
+  }
+
+  SentencePieceLiteProcessor processor = MakeMaxMatchProcessor(proto);
+  ASSERT_EQ(processor.status(), StatusCode::kOk);
+
+  // "abc": longest prefix at 0 is "ab" (6), followed by "c" (5).
+  std::vector<int> ids;
+  std::vector<std::string_view> pieces;
+  ASSERT_EQ(processor.Encode("abc", &ids), StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{6, 5}));
+
+  ASSERT_EQ(processor.EncodeNormalized("abc", &ids, &pieces), StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{6, 5}));
+  EXPECT_EQ(pieces, (std::vector<std::string_view>{"ab", "c"}));
+}
+
+TEST(SentencePieceLiteMaxMatchTest,
+     ConvertBpeModelWithTemporaryEnableMaxMatchTest) {
+  using SP = ::sentencepiece::ModelProto::SentencePiece;
+  const auto proto = BuildMaxMatchProto(
+      {{"a", SP::NORMAL}, {"b", SP::NORMAL}, {"ab", SP::NORMAL}},
+      ::sentencepiece::TrainerSpec::BPE);
+
+  ConverterOptions options;
+  options.temporary_enable_maxmatch = true;
+  auto fb_or = ToFlatbuffer(proto, options);
+  ASSERT_TRUE(fb_or.ok()) << fb_or.status();
+  EXPECT_EQ(GetModelProto(fb_or->data())->model_type(), ModelType_MAXMATCH);
+
+  SentencePieceLiteProcessor processor(*fb_or);
+  ASSERT_EQ(processor.status(), StatusCode::kOk);
+
+  std::vector<int> ids;
+  ASSERT_EQ(processor.Encode("ab", &ids), StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{5}));
+}
+
+TEST(SentencePieceLiteMaxMatchTest, DropoutTest) {
+  using SP = ::sentencepiece::ModelProto::SentencePiece;
+  SentencePieceLiteProcessor processor =
+      MakeMaxMatchProcessor(BuildMaxMatchProto(
+          {{"a", SP::NORMAL}, {"b", SP::NORMAL}, {"ab", SP::NORMAL}}));
+  ASSERT_EQ(processor.status(), StatusCode::kOk);
+
+  std::vector<int> ids;
+  std::vector<std::string_view> pieces;
+  auto sampler_05 = []() -> float { return 0.5f; };
+
+  // alpha = 0.0: deterministic longest match.
+  ASSERT_EQ(processor.SampleNormalized("ab", 0.0f, sampler_05, &ids, &pieces),
+            StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{5}));
+  EXPECT_EQ(pieces, (std::vector<std::string_view>{"ab"}));
+
+  // alpha = 1.0: 100% dropout falls back to "a" (3) and "b" (4).
+  ASSERT_EQ(processor.SampleNormalized("ab", 1.0f, sampler_05, &ids, &pieces),
+            StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{3, 4}));
+  EXPECT_EQ(pieces, (std::vector<std::string_view>{"a", "b"}));
+
+  // Controlled threshold: 0.1 < 0.2 drops "ab"; 0.9 >= 0.2 keeps "ab".
+  ASSERT_EQ(processor.SampleNormalized(
+                "ab", 0.2f, []() -> float { return 0.1f; }, &ids),
+            StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{3, 4}));
+
+  ASSERT_EQ(processor.SampleNormalized(
+                "ab", 0.2f, []() -> float { return 0.9f; }, &ids),
+            StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{5}));
+}
+
+TEST(SentencePieceLiteMaxMatchTest, UserDefinedSymbolsTest) {
+  using SP = ::sentencepiece::ModelProto::SentencePiece;
+  SentencePieceLiteProcessor processor =
+      MakeMaxMatchProcessor(BuildMaxMatchProto({{"[UD]", SP::USER_DEFINED},
+                                                {"a", SP::NORMAL},
+                                                {"b", SP::NORMAL},
+                                                {"[UD]a", SP::NORMAL},
+                                                {"bc", SP::USER_DEFINED},
+                                                {"abc", SP::NORMAL}}));
+  ASSERT_EQ(processor.status(), StatusCode::kOk);
+
+  // "[UD]a" -> "[UD]" (3), "a" (4) despite "[UD]a" (6) being in vocab.
+  // "abc"  -> "a" (4), "bc" (7) despite "abc" (8) being in vocab.
+  std::vector<int> ids;
+  std::vector<std::string_view> pieces;
+  ASSERT_EQ(processor.Encode("[UD]a", &ids), StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{3, 4}));
+  ASSERT_EQ(processor.EncodeNormalized("[UD]a", &ids, &pieces),
+            StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{3, 4}));
+  EXPECT_EQ(pieces, (std::vector<std::string_view>{"[UD]", "a"}));
+
+  ASSERT_EQ(processor.Encode("abc", &ids), StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{4, 7}));
+  ASSERT_EQ(processor.EncodeNormalized("abc", &ids, &pieces), StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{4, 7}));
+  EXPECT_EQ(pieces, (std::vector<std::string_view>{"a", "bc"}));
+
+  // 100% dropout must still preserve user-defined symbols intact.
+  auto drop_all = []() -> float { return 0.0f; };
+  ASSERT_EQ(processor.SampleNormalized("[UD]a", 1.0f, drop_all, &ids),
+            StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{3, 4}));
+  ASSERT_EQ(processor.SampleNormalized("abc", 1.0f, drop_all, &ids),
+            StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{4, 7}));
+}
+
+TEST(SentencePieceLiteMaxMatchTest, MultipleUserDefinedSymbolsTest) {
+  using SP = ::sentencepiece::ModelProto::SentencePiece;
+  SentencePieceLiteProcessor processor =
+      MakeMaxMatchProcessor(BuildMaxMatchProto({{"[UD1]", SP::USER_DEFINED},
+                                                {"[UD2]", SP::USER_DEFINED},
+                                                {"a", SP::NORMAL},
+                                                {"[UD1]a[UD2]", SP::NORMAL}}));
+  ASSERT_EQ(processor.status(), StatusCode::kOk);
+
+  std::vector<int> ids;
+  std::vector<std::string_view> pieces;
+  ASSERT_EQ(processor.EncodeNormalized("[UD1]a[UD2]", &ids, &pieces),
+            StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{3, 5, 4}));
+  EXPECT_EQ(pieces, (std::vector<std::string_view>{"[UD1]", "a", "[UD2]"}));
+}
+
+TEST(SentencePieceLiteMaxMatchTest, ByteFallbackTest) {
+  using SP = ::sentencepiece::ModelProto::SentencePiece;
+  SentencePieceLiteProcessor processor = MakeMaxMatchProcessor(
+      BuildMaxMatchProto({{"a", SP::NORMAL}, {"b", SP::NORMAL}},
+                         ::sentencepiece::TrainerSpec::UNIGRAM,
+                         /*byte_fallback=*/true));
+  ASSERT_EQ(processor.status(), StatusCode::kOk);
+
+  // 'X' (0x58) falls back to byte piece ID 5 + 0x58.
+  std::vector<int> ids;
+  std::vector<std::string_view> pieces;
+  ASSERT_EQ(processor.EncodeNormalized("aXb", &ids, &pieces), StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{3, 5 + 0x58, 4}));
 }
 
 }  // namespace

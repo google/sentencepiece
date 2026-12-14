@@ -236,7 +236,6 @@ absl::StatusOr<std::string> ToFlatbuffer(
     }
     is_bpe = (model_type == ::sentencepiece::TrainerSpec::BPE);
     byte_fallback_enabled = ts.byte_fallback();
-    fbs.unk_id = ts.unk_id();
     fbs.unk_surface = ts.unk_surface();
     fbs.model_type =
         static_cast<::sentencepiece::lite::ModelType>(ts.model_type());
@@ -254,7 +253,12 @@ absl::StatusOr<std::string> ToFlatbuffer(
     // UNIGRAM.
     fbs.model_type = ::sentencepiece::lite::ModelType_UNIGRAM;
   }
+  if (options.temporary_enable_maxmatch) {
+    fbs.model_type = ::sentencepiece::lite::ModelType_MAXMATCH;
+    is_bpe = false;
+  }
 
+  fbs.unk_id = -1;
   fbs.bos_id = -1;
   fbs.eos_id = -1;
   fbs.pad_id = -1;
@@ -300,6 +304,13 @@ absl::StatusOr<std::string> ToFlatbuffer(
     }
     piece_view = fbs.pieces.back();
     pieces_to_sort.emplace_back(piece_view, i);
+    if (piece_type == ::sentencepiece::ModelProto::SentencePiece::UNKNOWN) {
+      if (fbs.unk_id >= 0) {
+        return absl::InvalidArgumentError(
+            "Model vocabulary contains multiple UNKNOWN pieces.");
+      }
+      fbs.unk_id = i;
+    }
     if (piece_type ==
         ::sentencepiece::ModelProto::SentencePiece::USER_DEFINED) {
       user_defined_pieces.emplace_back(piece_view, i);
@@ -330,31 +341,31 @@ absl::StatusOr<std::string> ToFlatbuffer(
         static_cast<::sentencepiece::lite::PieceType>(piece_type));
   }
 
-  // 3. Convert normalizer_spec options
-  if (proto.has_normalizer_spec()) {
-    const auto& ns = proto.normalizer_spec();
-    fbs.normalizer_spec =
-        std::make_unique<::sentencepiece::lite::NormalizerSpecT>();
-    fbs.normalizer_spec->name = ns.name();
-    std::vector<uint8_t> charsmap(ns.precompiled_charsmap().begin(),
-                                  ns.precompiled_charsmap().end());
-    // SentencePiece stores precompiled_charsmap in Little-Endian format.
-    // On Big-Endian platforms, convert trie_blob_size and all DoubleArray units
-    // to native Big-Endian so that the runtime can access the trie directly
-    // with zero copy.
-    if constexpr (std::endian::native == std::endian::big) {
-      SwapPrecompiledCharsmapEndian(&charsmap, /*from_little_endian=*/true);
-    }
-    fbs.normalizer_spec->precompiled_charsmap = std::move(charsmap);
-    fbs.normalizer_spec->add_dummy_prefix = ns.add_dummy_prefix();
-    fbs.normalizer_spec->remove_extra_whitespaces =
-        ns.remove_extra_whitespaces();
-    fbs.normalizer_spec->escape_whitespaces = ns.escape_whitespaces();
-    if (proto.has_trainer_spec()) {
-      fbs.normalizer_spec->treat_whitespace_as_suffix =
-          proto.trainer_spec().treat_whitespace_as_suffix();
-    }
+  if (!proto.denormalizer_spec().precompiled_charsmap().empty()) {
+    return absl::InvalidArgumentError(
+        "Denormalizer spec is not supported in FlatBuffers format.");
   }
+
+  // 3. Convert normalizer_spec options (using proto2 defaults when omitted)
+  const auto& ns = proto.normalizer_spec();
+  fbs.normalizer_spec =
+      std::make_unique<::sentencepiece::lite::NormalizerSpecT>();
+  fbs.normalizer_spec->name = ns.name();
+  std::vector<uint8_t> charsmap(ns.precompiled_charsmap().begin(),
+                                ns.precompiled_charsmap().end());
+  // SentencePiece stores precompiled_charsmap in Little-Endian format.
+  // On Big-Endian platforms, convert trie_blob_size and all DoubleArray units
+  // to native Big-Endian so that the runtime can access the trie directly
+  // with zero copy.
+  if constexpr (std::endian::native == std::endian::big) {
+    SwapPrecompiledCharsmapEndian(&charsmap, /*from_little_endian=*/true);
+  }
+  fbs.normalizer_spec->precompiled_charsmap = std::move(charsmap);
+  fbs.normalizer_spec->add_dummy_prefix = ns.add_dummy_prefix();
+  fbs.normalizer_spec->remove_extra_whitespaces = ns.remove_extra_whitespaces();
+  fbs.normalizer_spec->escape_whitespaces = ns.escape_whitespaces();
+  fbs.normalizer_spec->treat_whitespace_as_suffix =
+      proto.trainer_spec().treat_whitespace_as_suffix();
 
   // 4. Build Trie offline
   auto pieces_trie_blob_or = BuildDoubleArrayBlob(std::move(pieces_to_sort));

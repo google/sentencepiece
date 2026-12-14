@@ -28,6 +28,10 @@ ABSL_FLAG(std::string, model, "",
           "Path to the input SentencePiece Protobuf model (*.model)");
 ABSL_FLAG(std::string, output, "",
           "Path to the output FlatBuffers model (*.spm.fb)");
+ABSL_FLAG(bool, skip_char_bigrams, false,
+          "If true, skips building the character bigram trie for UNIGRAM and "
+          "MAXMATCH models (smaller output and faster load, but "
+          "PretokenizeAtSafeBoundaries becomes unavailable).");
 ABSL_FLAG(bool, treat_null_byte_as_unused, false,
           "If true, automatically converts pieces containing null bytes "
           "('\\0') into UNUSED pieces (requires byte_fallback = true).");
@@ -35,6 +39,11 @@ ABSL_FLAG(bool, allow_unsupported_model_type, false,
           "WORD and CHAR models are not supported in .spm.fb and fail by "
           "default. If true, allows converting them, but they fall back to "
           "UNIGRAM at runtime in SentencePieceLiteProcessor.");
+ABSL_FLAG(
+    bool, temporary_enable_maxmatch, false,
+    "Temporary flag to enable MAXMATCH model conversion. Official support will "
+    "be introduced in 0.3.0. MaxMatch is agnostic to training algorithms and "
+    "works with both Unigram and BPE models.");
 
 int main(int argc, char* argv[]) {
   absl::ParseCommandLine(argc, argv);
@@ -60,10 +69,13 @@ int main(int argc, char* argv[]) {
   }
 
   sentencepiece::lite::ConverterOptions options;
+  options.skip_char_bigrams = absl::GetFlag(FLAGS_skip_char_bigrams);
   options.treat_null_byte_as_unused =
       absl::GetFlag(FLAGS_treat_null_byte_as_unused);
   options.allow_unsupported_model_type =
       absl::GetFlag(FLAGS_allow_unsupported_model_type);
+  options.temporary_enable_maxmatch =
+      absl::GetFlag(FLAGS_temporary_enable_maxmatch);
 
   auto fbs_bytes_or = sentencepiece::lite::ToFlatbuffer(proto, options);
   if (!fbs_bytes_or.ok()) {

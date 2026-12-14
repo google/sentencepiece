@@ -124,6 +124,7 @@ class TokenCache {
   // Direct 2-Way Short-Circuit Scalar Cache Lookup with 1-Bit PLRU Update and
   // 16-bit Tag Validation.
   const int32_t* Lookup(uint64_t hash, uint16_t tag, size_t* out_count) {
+    if (!pairs_) return nullptr;
     const size_t pair_idx = (hash & mask_);
     TokenCachePair& pair = pairs_[pair_idx];
 
@@ -147,7 +148,7 @@ class TokenCache {
 
   // Insert or Update Cache Entry using Single-Block Branchless 1-Bit PLRU.
   void Insert(uint64_t hash, uint16_t tag, const int32_t* ids, size_t count) {
-    if (count == 0 || count > kMaxCachedTokenCount) return;
+    if (!pairs_ || count == 0 || count > kMaxCachedTokenCount) return;
 
     const size_t pair_idx = (hash & mask_);
     TokenCachePair& pair = pairs_[pair_idx];
@@ -197,12 +198,11 @@ class TokenCache {
 // High-level Utility Class for Cached SentencePieceLite Tokenization.
 //
 // Cache Key Partitioning and Multi-Model Thread-Local Usage:
-//   CachedSentencePieceLite mixes the memory address of the `processor`
-//   instance into the effective hashing seed (`cache.seed() ^
-//   (uintptr_t)&processor * kGoldenRatio`). This allows a single shared
+//   CachedSentencePieceLite mixes a unique per-instance ID of the `processor`
+//   into the effective hashing seed. This allows a single shared
 //   `thread_local TokenCache` to safely tokenize requests across different
-//   `SentencePieceLiteProcessor` instances without cross-model cache collisions
-//   or output corruption (pseudo per-instance cache partitioning).
+//   `SentencePieceLiteProcessor` instances, even when memory addresses are
+//   reused across processor destruction and reconstruction.
 //
 //   CAVEAT ON CACHE UTILIZATION:
 //   While functionally safe and collision-free, if multiple distinct model

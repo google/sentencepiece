@@ -134,15 +134,42 @@ void BM_Lite_Encode(benchmark::State& state, std::string_view model_filename,
   state.SetBytesProcessed(state.iterations() * ctx->input.size());
 }
 
-void BM_Lite_Cached_Encode(benchmark::State& state,
-                           std::string_view model_filename,
-                           std::string_view input_filename) {
+void BM_Lite_Cached_Cold_Encode(benchmark::State& state,
+                                std::string_view model_filename,
+                                std::string_view input_filename) {
   BenchmarkContext* ctx = GetContext(model_filename, input_filename);
   auto model_ptr = std::make_shared<std::string>(ctx->flatbuffer_model);
   SentencePieceLiteProcessor processor(model_ptr);
   TokenCache cache;
 
   std::vector<int> ids;
+  for (auto _ : state) {
+    state.PauseTiming();
+    cache.Clear();
+    state.ResumeTiming();
+    benchmark::DoNotOptimize(ctx->input);
+    StatusCode result =
+        CachedSentencePieceLite::Encode(processor, cache, ctx->input, &ids);
+    benchmark::DoNotOptimize(result);
+  }
+  state.SetBytesProcessed(state.iterations() * ctx->input.size());
+}
+
+void BM_Lite_Cached_Hot_Encode(benchmark::State& state,
+                               std::string_view model_filename,
+                               std::string_view input_filename) {
+  BenchmarkContext* ctx = GetContext(model_filename, input_filename);
+  auto model_ptr = std::make_shared<std::string>(ctx->flatbuffer_model);
+  SentencePieceLiteProcessor processor(model_ptr);
+  TokenCache cache;
+
+  std::vector<int> ids;
+  // Populate the cache once so timed iterations measure steady-state hits.
+  if (CachedSentencePieceLite::Encode(processor, cache, ctx->input, &ids) !=
+      StatusCode::kOk) {
+    std::cerr << "Failed to warm up CachedSentencePieceLite\n";
+    std::exit(1);
+  }
   for (auto _ : state) {
     benchmark::DoNotOptimize(ctx->input);
     StatusCode result =
@@ -209,15 +236,43 @@ void BM_Botchan_Lite_Encode(benchmark::State& state) {
 }
 BENCHMARK(BM_Botchan_Lite_Encode);
 
-void BM_Botchan_Lite_Cached_Encode(benchmark::State& state) {
-  BM_Lite_Cached_Encode(state, "botchan_en_bpe_1000.model", "botchan.txt");
+void BM_Botchan_Lite_Cached_Cold_Encode(benchmark::State& state) {
+  BM_Lite_Cached_Cold_Encode(state, "botchan_en_bpe_1000.model", "botchan.txt");
 }
-BENCHMARK(BM_Botchan_Lite_Cached_Encode);
+BENCHMARK(BM_Botchan_Lite_Cached_Cold_Encode);
+
+void BM_Botchan_Lite_Cached_Hot_Encode(benchmark::State& state) {
+  BM_Lite_Cached_Hot_Encode(state, "botchan_en_bpe_1000.model", "botchan.txt");
+}
+BENCHMARK(BM_Botchan_Lite_Cached_Hot_Encode);
 
 void BM_Botchan_Lite_Decode(benchmark::State& state) {
   BM_Lite_Decode(state, "botchan_en_bpe_1000.model", "botchan.txt");
 }
 BENCHMARK(BM_Botchan_Lite_Decode);
+
+constexpr std::string_view kBotchanUnusedModelPath =
+    "botchan_1000_bpe_10pct_unused.model";
+
+void BM_Botchan_Unused_Lite_Encode(benchmark::State& state) {
+  BM_Lite_Encode(state, kBotchanUnusedModelPath, "botchan.txt");
+}
+BENCHMARK(BM_Botchan_Unused_Lite_Encode);
+
+void BM_Botchan_Unused_Lite_Cached_Cold_Encode(benchmark::State& state) {
+  BM_Lite_Cached_Cold_Encode(state, kBotchanUnusedModelPath, "botchan.txt");
+}
+BENCHMARK(BM_Botchan_Unused_Lite_Cached_Cold_Encode);
+
+void BM_Botchan_Unused_Lite_Cached_Hot_Encode(benchmark::State& state) {
+  BM_Lite_Cached_Hot_Encode(state, kBotchanUnusedModelPath, "botchan.txt");
+}
+BENCHMARK(BM_Botchan_Unused_Lite_Cached_Hot_Encode);
+
+void BM_Botchan_Unused_Lite_Decode(benchmark::State& state) {
+  BM_Lite_Decode(state, kBotchanUnusedModelPath, "botchan.txt");
+}
+BENCHMARK(BM_Botchan_Unused_Lite_Decode);
 
 void BM_Wagahai_Lite_Encode(benchmark::State& state) {
   BM_Lite_Encode(state, "wagahaiwa_nekodearu_ja_bpe_byte_2000.model",
@@ -225,11 +280,18 @@ void BM_Wagahai_Lite_Encode(benchmark::State& state) {
 }
 BENCHMARK(BM_Wagahai_Lite_Encode);
 
-void BM_Wagahai_Lite_Cached_Encode(benchmark::State& state) {
-  BM_Lite_Cached_Encode(state, "wagahaiwa_nekodearu_ja_bpe_byte_2000.model",
-                        "wagahaiwa_nekodearu.txt");
+void BM_Wagahai_Lite_Cached_Cold_Encode(benchmark::State& state) {
+  BM_Lite_Cached_Cold_Encode(state,
+                             "wagahaiwa_nekodearu_ja_bpe_byte_2000.model",
+                             "wagahaiwa_nekodearu.txt");
 }
-BENCHMARK(BM_Wagahai_Lite_Cached_Encode);
+BENCHMARK(BM_Wagahai_Lite_Cached_Cold_Encode);
+
+void BM_Wagahai_Lite_Cached_Hot_Encode(benchmark::State& state) {
+  BM_Lite_Cached_Hot_Encode(state, "wagahaiwa_nekodearu_ja_bpe_byte_2000.model",
+                            "wagahaiwa_nekodearu.txt");
+}
+BENCHMARK(BM_Wagahai_Lite_Cached_Hot_Encode);
 
 void BM_Wagahai_Lite_Decode(benchmark::State& state) {
   BM_Lite_Decode(state, "wagahaiwa_nekodearu_ja_bpe_byte_2000.model",
@@ -242,10 +304,17 @@ void BM_Unigram_Lite_Encode(benchmark::State& state) {
 }
 BENCHMARK(BM_Unigram_Lite_Encode);
 
-void BM_Unigram_Lite_Cached_Encode(benchmark::State& state) {
-  BM_Lite_Cached_Encode(state, "botchan_en_unigram_1000.model", "botchan.txt");
+void BM_Unigram_Lite_Cached_Cold_Encode(benchmark::State& state) {
+  BM_Lite_Cached_Cold_Encode(state, "botchan_en_unigram_1000.model",
+                             "botchan.txt");
 }
-BENCHMARK(BM_Unigram_Lite_Cached_Encode);
+BENCHMARK(BM_Unigram_Lite_Cached_Cold_Encode);
+
+void BM_Unigram_Lite_Cached_Hot_Encode(benchmark::State& state) {
+  BM_Lite_Cached_Hot_Encode(state, "botchan_en_unigram_1000.model",
+                            "botchan.txt");
+}
+BENCHMARK(BM_Unigram_Lite_Cached_Hot_Encode);
 
 void BM_Unigram_Lite_Decode(benchmark::State& state) {
   BM_Lite_Decode(state, "botchan_en_unigram_1000.model", "botchan.txt");
@@ -279,10 +348,15 @@ void BM_Gemma_Lite_Encode(benchmark::State& state) {
 }
 BENCHMARK(BM_Gemma_Lite_Encode);
 
-void BM_Gemma_Lite_Cached_Encode(benchmark::State& state) {
-  BM_Lite_Cached_Encode(state, "gemma_tokenizer.model", "botchan.txt");
+void BM_Gemma_Lite_Cached_Cold_Encode(benchmark::State& state) {
+  BM_Lite_Cached_Cold_Encode(state, "gemma_tokenizer.model", "botchan.txt");
 }
-BENCHMARK(BM_Gemma_Lite_Cached_Encode);
+BENCHMARK(BM_Gemma_Lite_Cached_Cold_Encode);
+
+void BM_Gemma_Lite_Cached_Hot_Encode(benchmark::State& state) {
+  BM_Lite_Cached_Hot_Encode(state, "gemma_tokenizer.model", "botchan.txt");
+}
+BENCHMARK(BM_Gemma_Lite_Cached_Hot_Encode);
 
 void BM_Gemma_Lite_Decode(benchmark::State& state) {
   BM_Lite_Decode(state, "gemma_tokenizer.model", "botchan.txt");
@@ -294,11 +368,17 @@ void BM_Gemma_Wagahai_Lite_Encode(benchmark::State& state) {
 }
 BENCHMARK(BM_Gemma_Wagahai_Lite_Encode);
 
-void BM_Gemma_Wagahai_Lite_Cached_Encode(benchmark::State& state) {
-  BM_Lite_Cached_Encode(state, "gemma_tokenizer.model",
-                        "wagahaiwa_nekodearu.txt");
+void BM_Gemma_Wagahai_Lite_Cached_Cold_Encode(benchmark::State& state) {
+  BM_Lite_Cached_Cold_Encode(state, "gemma_tokenizer.model",
+                             "wagahaiwa_nekodearu.txt");
 }
-BENCHMARK(BM_Gemma_Wagahai_Lite_Cached_Encode);
+BENCHMARK(BM_Gemma_Wagahai_Lite_Cached_Cold_Encode);
+
+void BM_Gemma_Wagahai_Lite_Cached_Hot_Encode(benchmark::State& state) {
+  BM_Lite_Cached_Hot_Encode(state, "gemma_tokenizer.model",
+                            "wagahaiwa_nekodearu.txt");
+}
+BENCHMARK(BM_Gemma_Wagahai_Lite_Cached_Hot_Encode);
 
 void BM_Gemma_Wagahai_Lite_Decode(benchmark::State& state) {
   BM_Lite_Decode(state, "gemma_tokenizer.model", "wagahaiwa_nekodearu.txt");
