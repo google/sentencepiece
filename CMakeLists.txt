@@ -59,6 +59,9 @@ set_property(CACHE SPM_ABSL_PROVIDER PROPERTY STRINGS "module" "package")
 set(SPM_PROTOBUF_PROVIDER "module" CACHE STRING "Provider of protobuf library")
 set_property(CACHE SPM_PROTOBUF_PROVIDER PROPERTY STRINGS "module" "package")
 
+set(SPM_FLATBUFFERS_PROVIDER "module" CACHE STRING "Provider of flatbuffers library")
+set_property(CACHE SPM_FLATBUFFERS_PROVIDER PROPERTY STRINGS "module" "package")
+
 # ==============================================================================
 # 3. Compiler Flags, C++ Standard & Platform Configurations
 # ==============================================================================
@@ -256,31 +259,129 @@ elseif (SPM_PROTOBUF_PROVIDER STREQUAL "package")
 endif()
 
 # FlatBuffers
-if (NOT TARGET flatbuffers)
-  include(FetchContent)
-  set(FLATBUFFERS_BUILD_TESTS OFF CACHE BOOL "Disable flatbuffers tests" FORCE)
-  set(FLATBUFFERS_BUILD_FLATLIB ON CACHE BOOL "Enable flatbuffers library" FORCE)
-  set(FLATBUFFERS_INSTALL OFF CACHE BOOL "Disable flatbuffers install" FORCE)
+if (SPM_FLATBUFFERS_PROVIDER STREQUAL "module")
+  if (NOT TARGET flatbuffers AND NOT TARGET flatbuffers::flatbuffers AND NOT TARGET flatbuffers::flatbuffers_shared)
+    include(FetchContent)
+    set(FLATBUFFERS_BUILD_TESTS OFF CACHE BOOL "Disable flatbuffers tests" FORCE)
+    set(FLATBUFFERS_BUILD_FLATLIB ON CACHE BOOL "Enable flatbuffers library" FORCE)
+    set(FLATBUFFERS_INSTALL OFF CACHE BOOL "Disable flatbuffers install" FORCE)
+    if (SPM_FLATC_EXECUTABLE)
+      set(FLATBUFFERS_BUILD_FLATC OFF CACHE BOOL "Disable flatc binary as SPM_FLATC_EXECUTABLE is set" FORCE)
+    else()
+      set(FLATBUFFERS_BUILD_FLATC ON CACHE BOOL "Enable flatc binary" FORCE)
+    endif()
+    FetchContent_Declare(
+      flatbuffers
+      GIT_REPOSITORY https://github.com/google/flatbuffers.git
+      GIT_TAG v25.12.19-2026-02-06-03fffb2
+      GIT_SHALLOW TRUE
+      SOURCE_DIR "${CMAKE_BINARY_DIR}/third_party/flatbuffers-src"
+    )
+    FetchContent_MakeAvailable(flatbuffers)
+    FetchContent_GetProperties(flatbuffers SOURCE_DIR flatbuffers_SOURCE_DIR)
+    if (flatbuffers_SOURCE_DIR)
+      file(REMOVE_RECURSE "${flatbuffers_SOURCE_DIR}/tests/fuzzer")
+    endif()
+  endif()
+
+  if (TARGET flatbuffers)
+    set(SPM_FLATBUFFERS_TARGET flatbuffers)
+  elseif (SPM_ENABLE_SHARED AND TARGET flatbuffers::flatbuffers_shared)
+    set(SPM_FLATBUFFERS_TARGET flatbuffers::flatbuffers_shared)
+  elseif (TARGET flatbuffers::flatbuffers)
+    set(SPM_FLATBUFFERS_TARGET flatbuffers::flatbuffers)
+  elseif (TARGET flatbuffers::flatbuffers_shared)
+    set(SPM_FLATBUFFERS_TARGET flatbuffers::flatbuffers_shared)
+  endif()
+
   if (SPM_FLATC_EXECUTABLE)
-    set(FLATBUFFERS_BUILD_FLATC OFF CACHE BOOL "Disable flatc binary as SPM_FLATC_EXECUTABLE is set" FORCE)
+    if (NOT TARGET flatc)
+      add_executable(flatc IMPORTED GLOBAL)
+      set_target_properties(flatc PROPERTIES IMPORTED_LOCATION "${SPM_FLATC_EXECUTABLE}")
+    endif()
+    set(SPM_FLATC_CMD "${SPM_FLATC_EXECUTABLE}")
+    set(SPM_FLATC_DEP "")
+    set(_spm_flatc_to_verify "${SPM_FLATC_EXECUTABLE}")
+  elseif (TARGET flatc)
+    set(SPM_FLATC_TARGET flatc)
+  elseif (TARGET flatbuffers::flatc)
+    set(SPM_FLATC_TARGET flatbuffers::flatc)
   else()
-    set(FLATBUFFERS_BUILD_FLATC ON CACHE BOOL "Enable flatc binary" FORCE)
+    find_program(_SPM_FLATC_BIN flatc)
+    if (NOT _SPM_FLATC_BIN)
+      message(FATAL_ERROR
+        "flatc executable not found. Build flatc or specify "
+        "-DSPM_FLATC_EXECUTABLE=/path/to/flatc.")
+    endif()
+    set(SPM_FLATC_CMD "${_SPM_FLATC_BIN}")
+    set(SPM_FLATC_DEP "")
+    set(_spm_flatc_to_verify "${_SPM_FLATC_BIN}")
   endif()
-  FetchContent_Declare(
-    flatbuffers
-    GIT_REPOSITORY https://github.com/google/flatbuffers.git
-    GIT_TAG v25.12.19-2026-02-06-03fffb2
-    GIT_SHALLOW TRUE
-    SOURCE_DIR "${CMAKE_BINARY_DIR}/third_party/flatbuffers-src"
-  )
-  FetchContent_MakeAvailable(flatbuffers)
-  FetchContent_GetProperties(flatbuffers SOURCE_DIR flatbuffers_SOURCE_DIR)
-  if (flatbuffers_SOURCE_DIR)
-    file(REMOVE_RECURSE "${flatbuffers_SOURCE_DIR}/tests/fuzzer")
+elseif (SPM_FLATBUFFERS_PROVIDER STREQUAL "package")
+  if (NOT Flatbuffers_DIR)
+    find_package(flatbuffers CONFIG QUIET)
+  else()
+    find_package(Flatbuffers CONFIG QUIET)
   endif()
-  if (SPM_FLATC_EXECUTABLE AND NOT TARGET flatc)
-    add_executable(flatc IMPORTED GLOBAL)
-    set_target_properties(flatc PROPERTIES IMPORTED_LOCATION "${SPM_FLATC_EXECUTABLE}")
+  if (NOT flatbuffers_FOUND AND NOT Flatbuffers_FOUND)
+    find_package(Flatbuffers REQUIRED)
+  endif()
+
+  if (SPM_ENABLE_SHARED AND TARGET flatbuffers::flatbuffers_shared)
+    set(SPM_FLATBUFFERS_TARGET flatbuffers::flatbuffers_shared)
+  elseif (TARGET flatbuffers::flatbuffers)
+    set(SPM_FLATBUFFERS_TARGET flatbuffers::flatbuffers)
+  elseif (TARGET flatbuffers::flatbuffers_shared)
+    set(SPM_FLATBUFFERS_TARGET flatbuffers::flatbuffers_shared)
+  elseif (TARGET flatbuffers)
+    set(SPM_FLATBUFFERS_TARGET flatbuffers)
+  else()
+    message(FATAL_ERROR
+      "FlatBuffers package was found, but no usable library target "
+      "(flatbuffers::flatbuffers or flatbuffers::flatbuffers_shared) was defined.")
+  endif()
+
+  if (SPM_FLATC_EXECUTABLE)
+    set(SPM_FLATC_CMD "${SPM_FLATC_EXECUTABLE}")
+    set(SPM_FLATC_DEP "")
+    set(_spm_flatc_to_verify "${SPM_FLATC_EXECUTABLE}")
+  elseif (TARGET flatbuffers::flatc)
+    set(SPM_FLATC_TARGET flatbuffers::flatc)
+  elseif (TARGET flatc)
+    set(SPM_FLATC_TARGET flatc)
+  else()
+    find_program(_SPM_FLATC_BIN flatc)
+    if (NOT _SPM_FLATC_BIN)
+      message(FATAL_ERROR
+        "flatc executable not found. Install flatbuffers-compiler or specify "
+        "-DSPM_FLATC_EXECUTABLE=/path/to/flatc.")
+    endif()
+    set(SPM_FLATC_CMD "${_SPM_FLATC_BIN}")
+    set(SPM_FLATC_DEP "")
+    set(_spm_flatc_to_verify "${_SPM_FLATC_BIN}")
+  endif()
+else()
+  message(FATAL_ERROR
+    "Unsupported SPM_FLATBUFFERS_PROVIDER='${SPM_FLATBUFFERS_PROVIDER}'. "
+    "Expected 'module' or 'package'.")
+endif()
+
+if (NOT DEFINED SPM_FLATC_CMD AND DEFINED SPM_FLATC_TARGET)
+  if (CMAKE_CROSSCOMPILING AND CMAKE_CROSSCOMPILING_EMULATOR)
+    set(SPM_FLATC_CMD ${CMAKE_CROSSCOMPILING_EMULATOR} $<TARGET_FILE:${SPM_FLATC_TARGET}>)
+  else()
+    set(SPM_FLATC_CMD $<TARGET_FILE:${SPM_FLATC_TARGET}>)
+  endif()
+  set(SPM_FLATC_DEP ${SPM_FLATC_TARGET})
+endif()
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckFlatBuffersVersion.cmake")
+if (_spm_flatc_to_verify)
+  spm_verify_flatc_version("${_spm_flatc_to_verify}" "${SPM_FLATBUFFERS_TARGET}" "${flatbuffers_SOURCE_DIR}")
+elseif (DEFINED SPM_FLATC_TARGET AND NOT CMAKE_CROSSCOMPILING)
+  spm_get_imported_executable_path("${SPM_FLATC_TARGET}" _spm_imported_flatc)
+  if (_spm_imported_flatc)
+    spm_verify_flatc_version("${_spm_imported_flatc}" "${SPM_FLATBUFFERS_TARGET}" "${flatbuffers_SOURCE_DIR}")
   endif()
 endif()
 

@@ -38,29 +38,138 @@ endif()
 option(SPM_LITE_ENABLE_UTF8_RANGE "Enable utf8_range SIMD UTF-8 validation in SentencePiece Lite" ON)
 option(SPM_LITE_ENABLE_ABSL "Enable Abseil in SentencePiece Lite" ON)
 
-# ------------------------------------------------------------------------------
-# FlatBuffers Dependency Management via FetchContent
-# Downloads specified release tag dynamically if not already present.
-# HEAD is intentionally avoided to ensure build reproducibility.
-# ------------------------------------------------------------------------------
-if (NOT TARGET flatbuffers OR NOT TARGET flatc)
-  include(FetchContent)
-  set(FLATBUFFERS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-  set(FLATBUFFERS_BUILD_FLATLIB ON CACHE BOOL "" FORCE)
-  set(FLATBUFFERS_BUILD_FLATC ON CACHE BOOL "" FORCE)
-  set(FLATBUFFERS_INSTALL OFF CACHE BOOL "" FORCE)
+if (NOT DEFINED SPM_FLATBUFFERS_PROVIDER)
+  set(SPM_FLATBUFFERS_PROVIDER "module" CACHE STRING "Provider of flatbuffers library")
+  set_property(CACHE SPM_FLATBUFFERS_PROVIDER PROPERTY STRINGS "module" "package")
+endif()
 
-  FetchContent_Declare(
-    flatbuffers
-    GIT_REPOSITORY https://github.com/google/flatbuffers.git
-    GIT_TAG v25.12.19-2026-02-06-03fffb2
-    GIT_SHALLOW    TRUE
-    SOURCE_DIR     "${CMAKE_BINARY_DIR}/third_party/flatbuffers-src"
-  )
-  FetchContent_MakeAvailable(flatbuffers)
-  FetchContent_GetProperties(flatbuffers SOURCE_DIR flatbuffers_SOURCE_DIR)
-  if (flatbuffers_SOURCE_DIR)
-    file(REMOVE_RECURSE "${flatbuffers_SOURCE_DIR}/tests/fuzzer")
+# ------------------------------------------------------------------------------
+# FlatBuffers Dependency Management
+# Supports FetchContent ("module", pinned release tag for reproducibility) or
+# system package ("package" via find_package).
+# ------------------------------------------------------------------------------
+if (NOT SPM_FLATBUFFERS_TARGET)
+  if (SPM_FLATBUFFERS_PROVIDER STREQUAL "module")
+    if (NOT TARGET flatbuffers AND NOT TARGET flatbuffers::flatbuffers AND NOT TARGET flatbuffers::flatbuffers_shared)
+      include(FetchContent)
+      set(FLATBUFFERS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+      set(FLATBUFFERS_BUILD_FLATLIB ON CACHE BOOL "" FORCE)
+      set(FLATBUFFERS_INSTALL OFF CACHE BOOL "" FORCE)
+      if (SPM_FLATC_EXECUTABLE)
+        set(FLATBUFFERS_BUILD_FLATC OFF CACHE BOOL "" FORCE)
+      else()
+        set(FLATBUFFERS_BUILD_FLATC ON CACHE BOOL "" FORCE)
+      endif()
+
+      FetchContent_Declare(
+        flatbuffers
+        GIT_REPOSITORY https://github.com/google/flatbuffers.git
+        GIT_TAG v25.12.19-2026-02-06-03fffb2
+        GIT_SHALLOW    TRUE
+        SOURCE_DIR     "${CMAKE_BINARY_DIR}/third_party/flatbuffers-src"
+      )
+      FetchContent_MakeAvailable(flatbuffers)
+      FetchContent_GetProperties(flatbuffers SOURCE_DIR flatbuffers_SOURCE_DIR)
+      if (flatbuffers_SOURCE_DIR)
+        file(REMOVE_RECURSE "${flatbuffers_SOURCE_DIR}/tests/fuzzer")
+      endif()
+    endif()
+
+    if (TARGET flatbuffers)
+      set(SPM_FLATBUFFERS_TARGET flatbuffers)
+    elseif (TARGET flatbuffers::flatbuffers)
+      set(SPM_FLATBUFFERS_TARGET flatbuffers::flatbuffers)
+    elseif (TARGET flatbuffers::flatbuffers_shared)
+      set(SPM_FLATBUFFERS_TARGET flatbuffers::flatbuffers_shared)
+    endif()
+
+    if (SPM_FLATC_EXECUTABLE)
+      set(SPM_FLATC_CMD "${SPM_FLATC_EXECUTABLE}")
+      set(SPM_FLATC_DEP "")
+      set(_spm_flatc_to_verify "${SPM_FLATC_EXECUTABLE}")
+    elseif (TARGET flatc)
+      set(SPM_FLATC_TARGET flatc)
+    elseif (TARGET flatbuffers::flatc)
+      set(SPM_FLATC_TARGET flatbuffers::flatc)
+    else()
+      find_program(_SPM_FLATC_BIN flatc)
+      if (NOT _SPM_FLATC_BIN)
+        message(FATAL_ERROR
+          "flatc executable not found. Build flatc or specify "
+          "-DSPM_FLATC_EXECUTABLE=/path/to/flatc.")
+      endif()
+      set(SPM_FLATC_CMD "${_SPM_FLATC_BIN}")
+      set(SPM_FLATC_DEP "")
+      set(_spm_flatc_to_verify "${_SPM_FLATC_BIN}")
+    endif()
+  elseif (SPM_FLATBUFFERS_PROVIDER STREQUAL "package")
+    if (NOT Flatbuffers_DIR)
+      find_package(flatbuffers CONFIG QUIET)
+    else()
+      find_package(Flatbuffers CONFIG QUIET)
+    endif()
+    if (NOT flatbuffers_FOUND AND NOT Flatbuffers_FOUND)
+      find_package(Flatbuffers REQUIRED)
+    endif()
+
+    if (SPM_ENABLE_SHARED AND TARGET flatbuffers::flatbuffers_shared)
+      set(SPM_FLATBUFFERS_TARGET flatbuffers::flatbuffers_shared)
+    elseif (TARGET flatbuffers::flatbuffers)
+      set(SPM_FLATBUFFERS_TARGET flatbuffers::flatbuffers)
+    elseif (TARGET flatbuffers::flatbuffers_shared)
+      set(SPM_FLATBUFFERS_TARGET flatbuffers::flatbuffers_shared)
+    elseif (TARGET flatbuffers)
+      set(SPM_FLATBUFFERS_TARGET flatbuffers)
+    else()
+      message(FATAL_ERROR
+        "FlatBuffers package was found, but no usable library target "
+        "(flatbuffers::flatbuffers or flatbuffers::flatbuffers_shared) was defined.")
+    endif()
+
+    if (SPM_FLATC_EXECUTABLE)
+      set(SPM_FLATC_CMD "${SPM_FLATC_EXECUTABLE}")
+      set(SPM_FLATC_DEP "")
+      set(_spm_flatc_to_verify "${SPM_FLATC_EXECUTABLE}")
+    elseif (TARGET flatbuffers::flatc)
+      set(SPM_FLATC_TARGET flatbuffers::flatc)
+    elseif (TARGET flatc)
+      set(SPM_FLATC_TARGET flatc)
+    else()
+      find_program(_SPM_FLATC_BIN flatc)
+      if (NOT _SPM_FLATC_BIN)
+        message(FATAL_ERROR
+          "flatc executable not found. Install flatbuffers-compiler or specify "
+          "-DSPM_FLATC_EXECUTABLE=/path/to/flatc.")
+      endif()
+      set(SPM_FLATC_CMD "${_SPM_FLATC_BIN}")
+      set(SPM_FLATC_DEP "")
+      set(_spm_flatc_to_verify "${_SPM_FLATC_BIN}")
+    endif()
+  else()
+    message(FATAL_ERROR
+      "Unsupported SPM_FLATBUFFERS_PROVIDER='${SPM_FLATBUFFERS_PROVIDER}'. "
+      "Expected 'module' or 'package'.")
+  endif()
+
+  if (NOT DEFINED SPM_FLATC_CMD AND DEFINED SPM_FLATC_TARGET)
+    if (CMAKE_CROSSCOMPILING AND CMAKE_CROSSCOMPILING_EMULATOR)
+      set(SPM_FLATC_CMD ${CMAKE_CROSSCOMPILING_EMULATOR} $<TARGET_FILE:${SPM_FLATC_TARGET}>)
+    else()
+      set(SPM_FLATC_CMD $<TARGET_FILE:${SPM_FLATC_TARGET}>)
+    endif()
+    set(SPM_FLATC_DEP ${SPM_FLATC_TARGET})
+  endif()
+
+  if (EXISTS "${SPM_ROOT_DIR}/cmake/CheckFlatBuffersVersion.cmake")
+    include("${SPM_ROOT_DIR}/cmake/CheckFlatBuffersVersion.cmake")
+    if (_spm_flatc_to_verify)
+      spm_verify_flatc_version("${_spm_flatc_to_verify}" "${SPM_FLATBUFFERS_TARGET}" "${flatbuffers_SOURCE_DIR}")
+    elseif (DEFINED SPM_FLATC_TARGET AND NOT CMAKE_CROSSCOMPILING)
+      spm_get_imported_executable_path("${SPM_FLATC_TARGET}" _spm_imported_flatc)
+      if (_spm_imported_flatc)
+        spm_verify_flatc_version("${_spm_imported_flatc}" "${SPM_FLATBUFFERS_TARGET}" "${flatbuffers_SOURCE_DIR}")
+      endif()
+    endif()
   endif()
 endif()
 
@@ -68,7 +177,10 @@ endif()
 set(LITE_FBS_SRC "${CMAKE_CURRENT_SOURCE_DIR}/sentencepiece_lite.fbs")
 set(LITE_FBS_GEN_HDR "${CMAKE_CURRENT_BINARY_DIR}/sentencepiece_lite_generated.h")
 
-if (SPM_FLATC_EXECUTABLE)
+if (DEFINED SPM_FLATC_CMD)
+  set(FLATC_CMD ${SPM_FLATC_CMD})
+  set(FLATC_DEP ${SPM_FLATC_DEP})
+elseif (SPM_FLATC_EXECUTABLE)
   set(FLATC_CMD "${SPM_FLATC_EXECUTABLE}")
   set(FLATC_DEP "")
 elseif (CMAKE_CROSSCOMPILING AND CMAKE_CROSSCOMPILING_EMULATOR)
@@ -146,7 +258,9 @@ if (NOT TARGET protobuf::libprotobuf-lite AND NOT TARGET protobuf::libprotobuf)
     endif()
   endif()
 else()
-  FetchContent_GetProperties(protobuf SOURCE_DIR protobuf_SOURCE_DIR)
+  if (COMMAND FetchContent_GetProperties)
+    FetchContent_GetProperties(protobuf SOURCE_DIR protobuf_SOURCE_DIR)
+  endif()
   if (protobuf_SOURCE_DIR)
     include_directories(${protobuf_SOURCE_DIR}/src ${protobuf_SOURCE_DIR}/third_party/utf8_range)
   endif()
@@ -197,7 +311,7 @@ target_include_directories(sentencepiece_lite PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
 )
 
-target_link_libraries(sentencepiece_lite PUBLIC flatbuffers)
+target_link_libraries(sentencepiece_lite PUBLIC ${SPM_FLATBUFFERS_TARGET})
 
 if (SPM_LITE_ENABLE_ABSL AND TARGET absl::base)
   target_compile_definitions(sentencepiece_lite PUBLIC SENTENCEPIECE_LITE_USE_ABSL=1)
@@ -252,7 +366,7 @@ target_include_directories(sentencepiece_lite_fb_converter PUBLIC
 
 target_link_libraries(sentencepiece_lite_fb_converter PUBLIC
   sentencepiece_lite
-  flatbuffers
+  ${SPM_FLATBUFFERS_TARGET}
   ${LITE_PROTOBUF_LIB}
   absl::status
   absl::statusor
@@ -401,7 +515,7 @@ if (SPM_ENABLE_BENCHMARK)
     cached_sentencepiece_lite
     sentencepiece_lite
     sentencepiece_lite_fb_converter
-    flatbuffers
+    ${SPM_FLATBUFFERS_TARGET}
     benchmark::benchmark
     ${LITE_PROTOBUF_LIB}
     absl::status
