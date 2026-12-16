@@ -327,6 +327,33 @@ for i in range(10):
   ids_batch = sp.encode(sentences, return_type=int, thread_pool=pool)
 ```
 
+#### Packing variable-length batches with NumPy
+
+For a batch of sentences, `return_type='numpy'` gives you a list of 1D arrays,
+not a rectangular matrix. To store a nonempty batch without padding, concatenate
+the token IDs and keep the cumulative row lengths. Run this example from the
+`python/` directory of a checkout:
+
+```python
+import numpy as np
+import sentencepiece as spm
+
+sp = spm.SentencePieceProcessor(model_file='../data/botchan_en_unigram_1000.model')
+sentences = ['This is a test', '', 'Hello world']
+rows = sp.encode(sentences, return_type='numpy')
+ids = np.concatenate(rows)
+row_splits = np.cumsum([0] + [row.size for row in rows], dtype=np.int64)
+print(row_splits.tolist())  # [0, 6, 6, 10]
+
+# Split back into sentences before decoding.
+print(sp.decode(np.split(ids, row_splits[1:-1])))
+# ['This is a test', '', 'Hello world']
+```
+
+The boundaries index token IDs, not characters. Sentence `i` occupies
+`ids[row_splits[i]:row_splits[i + 1]]`. The repeated `6` preserves the empty
+sentence without inserting a special token.
+
 ### Parallel Encoding (Within-Document Parallelism)
 
 When tokenizing a **single, very large document** (e.g., a whole book or a massive text dump), you can use `parallel_encode` to split the document and tokenize it in parallel using multiple CPU threads. 
