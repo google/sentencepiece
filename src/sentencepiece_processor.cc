@@ -82,6 +82,20 @@ inline bool IsUnknownId(const ModelInterface& model, int unk_id, int id) {
          (id >= 0 && id < model.GetPieceSize() && model.IsUnknown(id));
 }
 
+// Appends `piece` to `output` with every kSpaceSymbol replaced by " ".
+// Same result as
+// absl::StrAppend(output, absl::StrReplaceAll(piece, {{kSpaceSymbol, " "}}))
+// without the temporary string and the substitution vector.
+void AppendReplacingSpaceSymbol(absl::string_view piece, std::string* output) {
+  for (size_t pos = piece.find(kSpaceSymbol); pos != absl::string_view::npos;
+       pos = piece.find(kSpaceSymbol)) {
+    output->append(piece.data(), pos);
+    output->push_back(' ');
+    piece.remove_prefix(pos + kSpaceSymbol.size());
+  }
+  output->append(piece.data(), piece.size());
+}
+
 absl::Status SampleEncodeToResult(const ModelInterface& model,
                                   absl::string_view normalized, int nbest_size,
                                   float alpha, EncodeResult* result) {
@@ -1483,18 +1497,22 @@ absl::Status SentencePieceProcessor::DecodeOptimized(
       piece = item;
       id = model_->PieceToId(piece);
     }
+    // Same checks as IsByteId() etc., with the piece size read once.
+    const bool is_valid_id = id >= 0 && id < num_pieces;
 
-    if (IsByteId(*model_, id)) {
+    if (is_valid_id && model_->IsByte(id)) {
       const int byte = PieceToByte(piece);
       RET_CHECK_LE(0, byte);
       byte_queue.append(1, byte);
     } else {
-      ABSL_RETURN_IF_ERROR(ProcessByteQueue());
+      if (!byte_queue.empty()) {
+        ABSL_RETURN_IF_ERROR(ProcessByteQueue());
+      }
       if (!detokenized->empty()) {
         is_bos_ws = false;
       }
 
-      if (IsControlId(*model_, id)) {
+      if (is_valid_id && model_->IsControl(id)) {
         continue;
       }
 
@@ -1511,15 +1529,14 @@ absl::Status SentencePieceProcessor::DecodeOptimized(
         }
       }
 
-      if (IsUnknownId(*model_, unk_id_, id)) {
+      if (id == unk_id_ || (is_valid_id && model_->IsUnknown(id))) {
         if (id >= 0 && model_->IdToPiece(id) == piece) {
           absl::StrAppend(detokenized, unk_surface);
         } else {
           absl::StrAppend(detokenized, piece);
         }
       } else {
-        absl::StrAppend(detokenized,
-                        absl::StrReplaceAll(p, {{kSpaceSymbol, " "}}));
+        AppendReplacingSpaceSymbol(p, detokenized);
       }
 
       if (has_bos_ws || !detokenized->empty()) {
