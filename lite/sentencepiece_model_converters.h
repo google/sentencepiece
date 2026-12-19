@@ -18,10 +18,13 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <string_view>
 
 #include "absl/numeric/bits.h"
 #include "absl/status/statusor.h"
+#include "sentencepiece_lite.h"
 #include "sentencepiece_model.pb.h"
 
 namespace sentencepiece::lite {
@@ -128,6 +131,28 @@ struct ConverterOptions {
 absl::StatusOr<std::string> ToFlatbuffer(
     const ::sentencepiece::ModelProto& proto,
     const ConverterOptions& options = {});
+
+// Converts `proto` to FlatBuffers on the fly via `ToFlatbuffer` and constructs
+// a `SentencePieceLiteProcessor` owning the converted buffer.
+absl::StatusOr<std::unique_ptr<SentencePieceLiteProcessor>>
+CreateProcessorFromModelProto(const ::sentencepiece::ModelProto& proto,
+                              const ConverterOptions& options = {});
+
+// Creates a `SentencePieceLiteProcessor` owning its backing FlatBuffers buffer
+// from `serialized_model`, which may be either a pre-converted FlatBuffers
+// model (`.spm.fb`) or a serialized `ModelProto` (`.model`).
+//
+// Tries FlatBuffers loading first and falls back to parsing and converting a
+// `ModelProto`. `options` applies only on the `ModelProto` path and is ignored
+// for pre-converted FlatBuffers models.
+//
+// Note: `.spm.fb` inputs are copied into an owned, aligned buffer (not
+// zero-copy). Callers that have fully migrated to `.spm.fb` should construct
+// `SentencePieceLiteProcessor` directly via `:sentencepiece_lite` for zero-copy
+// loading and minimal dependencies.
+absl::StatusOr<std::unique_ptr<SentencePieceLiteProcessor>>
+CreateProcessorFromSerializedModel(std::string_view serialized_model,
+                                   const ConverterOptions& options = {});
 
 // Swaps the 32-bit Darts trie words in `precompiled_charsmap` in-place between
 // little-endian (ModelProto wire format) and big-endian (FlatBuffer format on

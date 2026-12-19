@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -30,6 +31,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "darts.h"
+#include "flatbuffers/base.h"
 #include "flatbuffers/flatbuffers.h"
 #include "sentencepiece_lite.h"
 #include "sentencepiece_lite_generated.h"
@@ -200,6 +202,99 @@ absl::StatusOr<std::vector<uint8_t>> BuildBigramTrieBlob(
   const uint8_t* byte_ptr =
       reinterpret_cast<const uint8_t*>(bigram_trie.array());
   return std::vector<uint8_t>(byte_ptr, byte_ptr + bigram_trie.total_size());
+}
+
+// Quick O(1) structural pre-check for a FlatBuffers root table and vtable
+// header before allocating a copy of `buffer` for `SentencePieceLiteProcessor`.
+// Every valid FlatBuffer starts with a 4-byte aligned little-endian `uoffset_t`
+// pointing to the root table's 4-byte `soffset_t` vtable offset, which in turn
+// points to a 2-byte aligned vtable containing valid vtable and object sizes.
+// In contrast, every defined field in `sentencepiece::ModelProto` is
+// length-delimited (wire type 2, so `first_byte % 4 == 2`), letting `.model`
+// inputs bypass the copy immediately.
+bool HasPlausibleFlatBufferHeader(std::string_view buffer) {
+  if (buffer.size() < FLATBUFFERS_MIN_BUFFER_SIZE ||
+      buffer.size() >= static_cast<size_t>(FLATBUFFERS_MAX_BUFFER_SIZE)) {
+    return false;
+  }
+  flatbuffers::uoffset_t root_offset = 0;
+  std::memcpy(&root_offset, buffer.data(), sizeof(root_offset));
+  root_offset = flatbuffers::EndianScalar(root_offset);
+  if (root_offset < sizeof(flatbuffers::uoffset_t) ||
+      (root_offset % sizeof(flatbuffers::soffset_t)) != 0 ||
+      root_offset > buffer.size() - sizeof(flatbuffers::soffset_t)) {
+    return false;
+  }
+
+  flatbuffers::soffset_t vtable_rel_offset = 0;
+  std::memcpy(&vtable_rel_offset, buffer.data() + root_offset,
+              sizeof(vtable_rel_offset));
+  vtable_rel_offset = flatbuffers::EndianScalar(vtable_rel_offset);
+  const int64_t vtable_offset = static_cast<int64_t>(root_offset) -
+                                static_cast<int64_t>(vtable_rel_offset);
+  constexpr size_t kMinVtableSize = 2 * sizeof(flatbuffers::voffset_t);
+  if (vtable_offset < static_cast<int64_t>(sizeof(flatbuffers::uoffset_t)) ||
+      static_cast<size_t>(vtable_offset) > buffer.size() - kMinVtableSize ||
+      (static_cast<size_t>(vtable_offset) % sizeof(flatbuffers::voffset_t)) !=
+          0) {
+    return false;
+  }
+
+  flatbuffers::voffset_t vtable_size = 0;
+  flatbuffers::voffset_t table_size = 0;
+  std::memcpy(&vtable_size, buffer.data() + vtable_offset, sizeof(vtable_size));
+  std::memcpy(&table_size,
+              buffer.data() + vtable_offset + sizeof(flatbuffers::voffset_t),
+              sizeof(table_size));
+  vtable_size = flatbuffers::EndianScalar(vtable_size);
+  table_size = flatbuffers::EndianScalar(table_size);
+  if (vtable_size < kMinVtableSize ||
+      (vtable_size % sizeof(flatbuffers::voffset_t)) != 0 ||
+      vtable_size > buffer.size() - static_cast<size_t>(vtable_offset)) {
+    return false;
+  }
+  if (table_size < sizeof(flatbuffers::soffset_t) ||
+      table_size > buffer.size() - root_offset) {
+    return false;
+  }
+  return true;
+}
+
+absl::StatusOr<std::unique_ptr<SentencePieceLiteProcessor>>
+CreateProcessorFromSerializedProto(std::string_view serialized_proto,
+                                   const ConverterOptions& options) {
+  ::sentencepiece::ModelProto proto;
+  if (!proto.ParseFromString(serialized_proto)) {
+    return absl::InvalidArgumentError(
+        "Failed to parse serialized SentencePiece ModelProto.");
+  }
+  return CreateProcessorFromModelProto(proto, options);
+}
+
+absl::StatusOr<std::unique_ptr<SentencePieceLiteProcessor>>
+CreateProcessorFromSerializedFlatBuffer(
+    std::string_view serialized_flatbuffer) {
+  if (serialized_flatbuffer.empty()) {
+    return absl::InvalidArgumentError(
+        "Serialized SentencePiece FlatBuffer is empty.");
+  }
+  if (!HasPlausibleFlatBufferHeader(serialized_flatbuffer)) {
+    return absl::InvalidArgumentError(
+        "Invalid serialized SentencePiece FlatBuffer header.");
+  }
+  // Copy into a heap-allocated `std::string` so the returned processor owns
+  // its buffer and satisfies FlatBuffers alignment requirements even if
+  // `serialized_flatbuffer` is misaligned or temporary.
+  auto shared_buffer = std::make_shared<std::string>(serialized_flatbuffer);
+  auto processor =
+      std::make_unique<SentencePieceLiteProcessor>(std::move(shared_buffer));
+  if (processor->status() != StatusCode::kOk) {
+    return absl::Status(
+        static_cast<absl::StatusCode>(processor->status()),
+        "Failed to initialize SentencePieceLiteProcessor from serialized "
+        "FlatBuffer.");
+  }
+  return processor;
 }
 
 }  // namespace
@@ -485,6 +580,53 @@ absl::StatusOr<std::string> ToFlatbuffer(
   builder.Finish(offset);
   return std::string(reinterpret_cast<const char*>(builder.GetBufferPointer()),
                      builder.GetSize());
+}
+
+absl::StatusOr<std::unique_ptr<SentencePieceLiteProcessor>>
+CreateProcessorFromModelProto(const ::sentencepiece::ModelProto& proto,
+                              const ConverterOptions& options) {
+  auto fb_model = ToFlatbuffer(proto, options);
+  if (!fb_model.ok()) {
+    return fb_model.status();
+  }
+  auto processor = std::make_unique<SentencePieceLiteProcessor>(
+      std::make_shared<std::string>(std::move(*fb_model)));
+  if (processor->status() != StatusCode::kOk) {
+    return absl::Status(static_cast<absl::StatusCode>(processor->status()),
+                        "Failed to initialize SentencePieceLiteProcessor.");
+  }
+  return processor;
+}
+
+absl::StatusOr<std::unique_ptr<SentencePieceLiteProcessor>>
+CreateProcessorFromSerializedModel(std::string_view serialized_model,
+                                   const ConverterOptions& options) {
+  if (serialized_model.empty()) {
+    return absl::InvalidArgumentError(
+        "Serialized SentencePiece model is empty.");
+  }
+
+  // Try FlatBuffers first: `CreateProcessorFromSerializedFlatBuffer` rejects
+  // non-FlatBuffers headers in O(1) without copying, and
+  // `SentencePieceLiteProcessor` runs strict FlatBuffers + trie verification so
+  // a serialized `ModelProto` never falsely succeeds, whereas protobuf accepts
+  // unknown fields.
+  auto fb_processor_or =
+      CreateProcessorFromSerializedFlatBuffer(serialized_model);
+  if (fb_processor_or.ok()) {
+    return fb_processor_or;
+  }
+
+  auto proto_processor_or =
+      CreateProcessorFromSerializedProto(serialized_model, options);
+  if (proto_processor_or.ok()) {
+    return proto_processor_or;
+  }
+
+  return absl::InvalidArgumentError(absl::StrCat(
+      "Failed to load serialized SentencePiece model as FlatBuffer (",
+      fb_processor_or.status().message(), ") or ModelProto (",
+      proto_processor_or.status().message(), ")."));
 }
 
 }  // namespace sentencepiece::lite

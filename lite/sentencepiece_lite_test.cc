@@ -2942,5 +2942,174 @@ TEST(SentencePieceLiteMaxMatchTest, ByteFallbackTest) {
   EXPECT_EQ(ids, (std::vector<int>{3, 5 + 0x58, 4}));
 }
 
+TEST(SentencePieceLiteTest,
+     CreateProcessorFromModelProtoUsesDefaultNormalizerSpecWhenUnset) {
+  ::sentencepiece::ModelProto proto;
+  auto* trainer_spec = proto.mutable_trainer_spec();
+  trainer_spec->set_model_type(::sentencepiece::TrainerSpec::UNIGRAM);
+  trainer_spec->set_unk_id(0);
+
+  auto add_piece = [&proto](
+                       std::string_view piece, float score,
+                       ::sentencepiece::ModelProto::SentencePiece::Type type =
+                           ::sentencepiece::ModelProto::SentencePiece::NORMAL) {
+    auto* p = proto.add_pieces();
+    p->set_piece(piece);
+    p->set_score(score);
+    p->set_type(type);
+  };
+  add_piece("<unk>", 0.0f, ::sentencepiece::ModelProto::SentencePiece::UNKNOWN);
+  add_piece("\xE2\x96\x81hello", -1.0f);
+  add_piece("\xE2\x96\x81world", -1.0f);
+
+  ASSERT_FALSE(proto.has_normalizer_spec());
+  auto processor_or = CreateProcessorFromModelProto(proto);
+  ASSERT_TRUE(processor_or.ok()) << processor_or.status();
+
+  std::string normalized;
+  ASSERT_EQ((*processor_or)->Normalize("  hello   world  ", &normalized),
+            StatusCode::kOk);
+  EXPECT_EQ(normalized, "\xE2\x96\x81hello\xE2\x96\x81world");
+
+  std::vector<int> ids;
+  ASSERT_EQ((*processor_or)->Encode("hello world", &ids), StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{1, 2}));
+}
+
+TEST(SentencePieceLiteTest, CreateProcessorFromModelProto) {
+  const std::string model_bytes = ReadFile("test_data/test_oss_model.model");
+  ::sentencepiece::ModelProto proto;
+  ASSERT_TRUE(proto.ParseFromString(model_bytes));
+
+  auto from_proto = CreateProcessorFromModelProto(proto);
+  ASSERT_TRUE(from_proto.ok()) << from_proto.status();
+
+  auto from_serialized = CreateProcessorFromSerializedModel(model_bytes);
+  ASSERT_TRUE(from_serialized.ok()) << from_serialized.status();
+
+  std::vector<int> ids_from_proto;
+  std::vector<int> ids_from_serialized;
+  ASSERT_EQ((*from_proto)->Encode("hello world", &ids_from_proto),
+            StatusCode::kOk);
+  ASSERT_EQ((*from_serialized)->Encode("hello world", &ids_from_serialized),
+            StatusCode::kOk);
+  EXPECT_FALSE(ids_from_proto.empty());
+  EXPECT_EQ(ids_from_proto, ids_from_serialized);
+}
+
+TEST(SentencePieceLiteTest, CreateProcessorFromSerializedModel) {
+  const std::string model_bytes = ReadFile("test_data/test_oss_model.model");
+  ::sentencepiece::ModelProto proto;
+  ASSERT_TRUE(proto.ParseFromString(model_bytes));
+  auto fb_bytes_or = ToFlatbuffer(proto);
+  ASSERT_TRUE(fb_bytes_or.ok()) << fb_bytes_or.status();
+  const std::string& fb_bytes = *fb_bytes_or;
+
+  auto from_serialized_proto = CreateProcessorFromSerializedModel(model_bytes);
+  ASSERT_TRUE(from_serialized_proto.ok()) << from_serialized_proto.status();
+
+  // Pass a temporary copy to verify the returned processor owns its FlatBuffer.
+  std::unique_ptr<SentencePieceLiteProcessor> from_serialized_fb;
+  {
+    std::string temp_fb = fb_bytes;
+    auto processor_or = CreateProcessorFromSerializedModel(temp_fb);
+    ASSERT_TRUE(processor_or.ok()) << processor_or.status();
+    from_serialized_fb = std::move(*processor_or);
+  }
+
+  // Misaligned string_view pointing into a FlatBuffer must still succeed.
+  std::string padded_fb = "x" + fb_bytes;
+  std::string_view misaligned_fb = std::string_view(padded_fb).substr(1);
+  ASSERT_NE(reinterpret_cast<uintptr_t>(misaligned_fb.data()) % 4,
+            uintptr_t{0});
+  auto from_misaligned_fb = CreateProcessorFromSerializedModel(misaligned_fb);
+  ASSERT_TRUE(from_misaligned_fb.ok()) << from_misaligned_fb.status();
+
+  std::vector<int> ids_from_proto;
+  std::vector<int> ids_from_fb;
+  std::vector<int> ids_from_misaligned_fb;
+  ASSERT_EQ((*from_serialized_proto)->Encode("hello world", &ids_from_proto),
+            StatusCode::kOk);
+  ASSERT_EQ(from_serialized_fb->Encode("hello world", &ids_from_fb),
+            StatusCode::kOk);
+  ASSERT_EQ(
+      (*from_misaligned_fb)->Encode("hello world", &ids_from_misaligned_fb),
+      StatusCode::kOk);
+  EXPECT_FALSE(ids_from_proto.empty());
+  EXPECT_EQ(ids_from_proto, ids_from_fb);
+  EXPECT_EQ(ids_from_proto, ids_from_misaligned_fb);
+
+  // Verify BPE models work for both serialized ModelProto and FlatBuffer.
+  const std::string bpe_model_bytes =
+      ReadFile("test_data/botchan_1000_bpe.model");
+  ::sentencepiece::ModelProto bpe_proto;
+  ASSERT_TRUE(bpe_proto.ParseFromString(bpe_model_bytes));
+  auto bpe_fb_bytes_or = ToFlatbuffer(bpe_proto);
+  ASSERT_TRUE(bpe_fb_bytes_or.ok()) << bpe_fb_bytes_or.status();
+  const std::string& bpe_fb_bytes = *bpe_fb_bytes_or;
+
+  auto bpe_from_proto = CreateProcessorFromSerializedModel(bpe_model_bytes);
+  ASSERT_TRUE(bpe_from_proto.ok()) << bpe_from_proto.status();
+  auto bpe_from_fb = CreateProcessorFromSerializedModel(bpe_fb_bytes);
+  ASSERT_TRUE(bpe_from_fb.ok()) << bpe_from_fb.status();
+  std::vector<int> bpe_proto_ids;
+  std::vector<int> bpe_fb_ids;
+  ASSERT_EQ((*bpe_from_proto)->Encode("hello world", &bpe_proto_ids),
+            StatusCode::kOk);
+  ASSERT_EQ((*bpe_from_fb)->Encode("hello world", &bpe_fb_ids),
+            StatusCode::kOk);
+  EXPECT_EQ(bpe_proto_ids, bpe_fb_ids);
+
+  // Verify ConverterOptions and conversion error messages are preserved on the
+  // serialized ModelProto path.
+  ::sentencepiece::ModelProto word_proto = proto;
+  word_proto.mutable_trainer_spec()->set_model_type(
+      ::sentencepiece::TrainerSpec::WORD);
+  std::string serialized_word_proto;
+  ASSERT_TRUE(word_proto.SerializeToString(&serialized_word_proto));
+  auto unsupported_word =
+      CreateProcessorFromSerializedModel(serialized_word_proto);
+  EXPECT_FALSE(unsupported_word.ok());
+  EXPECT_EQ(unsupported_word.status().code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_NE(unsupported_word.status().message().find("Unsupported model type"),
+            std::string_view::npos)
+      << unsupported_word.status();
+  auto allowed_word = CreateProcessorFromSerializedModel(
+      serialized_word_proto, {.allow_unsupported_model_type = true});
+  EXPECT_TRUE(allowed_word.ok()) << allowed_word.status();
+
+  auto invalid = CreateProcessorFromSerializedModel("not a valid model proto");
+  EXPECT_FALSE(invalid.ok());
+  EXPECT_EQ(invalid.status().code(), absl::StatusCode::kInvalidArgument);
+
+  auto empty = CreateProcessorFromSerializedModel("");
+  EXPECT_FALSE(empty.ok());
+  EXPECT_EQ(empty.status().code(), absl::StatusCode::kInvalidArgument);
+
+  // Malformed buffer with a plausible 4-byte aligned root offset (8) but an
+  // invalid vtable offset/size should be rejected by the header pre-check.
+  std::string bad_vtable(16, '\0');
+  bad_vtable[0] = 8;
+  auto invalid_vtable = CreateProcessorFromSerializedModel(bad_vtable);
+  EXPECT_FALSE(invalid_vtable.ok());
+  EXPECT_EQ(invalid_vtable.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_NE(invalid_vtable.status().message().find(
+                "Invalid serialized SentencePiece FlatBuffer header."),
+            std::string_view::npos)
+      << invalid_vtable.status();
+
+  auto truncated_fb = CreateProcessorFromSerializedModel(
+      std::string_view(fb_bytes).substr(0, 64));
+  EXPECT_FALSE(truncated_fb.ok());
+  EXPECT_EQ(truncated_fb.status().code(), absl::StatusCode::kInvalidArgument);
+
+  auto truncated_proto = CreateProcessorFromSerializedModel(
+      std::string_view(model_bytes).substr(0, 64));
+  EXPECT_FALSE(truncated_proto.ok());
+  EXPECT_EQ(truncated_proto.status().code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
 }  // namespace
 }  // namespace sentencepiece::lite

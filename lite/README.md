@@ -348,6 +348,75 @@ void TokenizeWorker(const sentencepiece::lite::SentencePieceLiteProcessor& proce
 }
 ```
 
+#### Bounding Memory Usage Across Many Threads
+
+Using a plain `thread_local TokenCache` is the simplest approach, but in applications that spawn many concurrent threads, per-thread caches (1 MB each by default for `Capacity::kMedium`) can put significant pressure on memory. To enforce an upper bound on total cache memory, wrap cache acquisition in a helper class such as `BoundedTokenCache` below: it creates at most `max_caches` per-thread caches at a time, returns `nullptr` once the limit is reached so callers can fall back to uncached `SentencePieceLiteProcessor::Encode()`, and frees the slot when a thread exits so new or previously rejected threads can acquire a cache.
+
+Note that this is a minimal reference implementation (for example, it shares a single process-wide limit, assumes `max_caches` and `capacity` stay consistent across calls, and omits rollback of `active` on `std::bad_alloc` in exception-enabled builds). Because `CachedSentencePieceLite` partitions cache keys by `processor.instance_id()`, a single process-wide pool is safe to share across multiple `SentencePieceLiteProcessor` instances; if you need independent limits, separate them with a tag template parameter (or adjust the helper for your application's lifecycle).
+
+```cpp
+#include <atomic>
+#include <cstddef>
+#include <memory>
+#include <string_view>
+#include <vector>
+
+#include "cached_sentencepiece_lite.h"
+#include "sentencepiece_lite.h"
+
+namespace {
+
+using ::sentencepiece::lite::CachedSentencePieceLite;
+using ::sentencepiece::lite::SentencePieceLiteProcessor;
+using ::sentencepiece::lite::TokenCache;
+
+// Minimal process-wide helper that caps the number of live thread-local
+// TokenCache instances at `max_caches`.
+class BoundedTokenCache {
+ public:
+  static TokenCache* Get(
+      size_t max_caches,
+      TokenCache::Capacity capacity = TokenCache::Capacity::kMedium) {
+    static std::atomic<size_t> active{0};
+    struct Slot {
+      std::unique_ptr<TokenCache> cache;
+      ~Slot() {
+        if (cache) {
+          cache.reset();  // Free memory before releasing the slot.
+          active.fetch_sub(1, std::memory_order_release);
+        }
+      }
+    };
+
+    thread_local Slot slot;
+    if (slot.cache) return slot.cache.get();
+
+    size_t n = active.load(std::memory_order_acquire);
+    while (n < max_caches) {
+      if (active.compare_exchange_weak(n, n + 1, std::memory_order_acq_rel,
+                                       std::memory_order_acquire)) {
+        slot.cache = std::make_unique<TokenCache>(capacity);
+        return slot.cache.get();
+      }
+    }
+    return nullptr;
+  }
+};
+
+}  // namespace
+
+void TokenizeWorker(const SentencePieceLiteProcessor& processor,
+                    std::string_view text) {
+  std::vector<int> ids;
+  if (TokenCache* cache = BoundedTokenCache::Get(/*max_caches=*/32);
+      cache != nullptr) {
+    CachedSentencePieceLite::Encode(processor, *cache, text, &ids);
+  } else {
+    processor.Encode(text, &ids);  // Fallback when the cache limit is reached.
+  }
+}
+```
+
 ---
 
 ## 7. Standalone Amalgamation Distribution (`dist/`)
