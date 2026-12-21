@@ -237,7 +237,7 @@ if (NOT TARGET protobuf::libprotobuf-lite AND NOT TARGET protobuf::libprotobuf)
   FetchContent_Declare(
     protobuf
     GIT_REPOSITORY https://github.com/protocolbuffers/protobuf.git
-    GIT_TAG v37.0
+    GIT_TAG v37.1
     GIT_SHALLOW TRUE
   )
   if (MSVC)
