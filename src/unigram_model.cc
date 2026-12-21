@@ -185,6 +185,28 @@ Lattice::Node* Lattice::Insert(int pos, int length) {
   return node;
 }
 
+void Lattice::RemoveOverlappingNodes(const std::vector<Node*>& nodes) {
+  // covered_by[i] is the node of |nodes| that covers the i-th character.
+  std::vector<const Node*> covered_by(size(), nullptr);
+  for (const Node* node : nodes) {
+    std::fill_n(covered_by.begin() + node->pos, node->length, node);
+  }
+
+  const auto overlaps = [&covered_by](const Node* node) {
+    const auto begin = covered_by.begin() + node->pos;
+    return std::any_of(begin, begin + node->length, [node](const Node* other) {
+      return other != nullptr && other != node;
+    });
+  };
+
+  // The length of BOS and EOS is 0, so they are never removed.
+  for (auto* all_nodes : {&begin_nodes_, &end_nodes_}) {
+    for (auto& nodes_at_pos : *all_nodes) {
+      std::erase_if(nodes_at_pos, overlaps);
+    }
+  }
+}
+
 Lattice::LatticePathWithScore Lattice::Viterbi() {
   const size_t len = size();
   if (len == 0) return {};
@@ -619,6 +641,8 @@ void Model::PopulateNodes(Lattice* lattice) const {
   std::vector<Darts::DoubleArray::result_pair_type> trie_results(
       trie_results_size_ + 1);
 
+  bool has_user_defined_node = false;
+
   for (size_t begin_pos = 0; begin_pos < len; ++begin_pos) {
     const char* begin = lattice->surface(begin_pos);
 
@@ -646,8 +670,10 @@ void Model::PopulateNodes(Lattice* lattice) const {
       if (!node) continue;
       node->id = id;  // the value of Trie stores vocab_id.
       // User defined symbol receives extra bonus to always be selected.
-      node->score = IsUserDefinedInlined(id) ? GetUserDefinedScore(length)
-                                             : GetScoreInlined(id);
+      const bool is_user_defined = IsUserDefinedInlined(id);
+      node->score =
+          is_user_defined ? GetUserDefinedScore(length) : GetScoreInlined(id);
+      has_user_defined_node |= is_user_defined;
       if (!has_single_node && node->length == 1) {
         has_single_node = true;
       }
@@ -660,6 +686,17 @@ void Model::PopulateNodes(Lattice* lattice) const {
         node->score = unk_score;
       }
     }
+  }
+
+  // The bonus only makes the best path use user defined symbols. N-best and
+  // sampling consider the other paths too, so remove those that split a symbol
+  // of the best path.
+  if (has_user_defined_node) {
+    std::vector<Lattice::Node*> symbols = lattice->Viterbi().first;
+    std::erase_if(symbols, [this](const Lattice::Node* node) {
+      return !IsUserDefinedInlined(node->id);
+    });
+    lattice->RemoveOverlappingNodes(symbols);
   }
 }
 

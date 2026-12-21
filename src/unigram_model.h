@@ -81,6 +81,11 @@ class Lattice {
   // After calling this method, The caller must set Node::score and Node::id.
   Node* Insert(int pos, int length);
 
+  // Removes all nodes that overlap with one of |nodes|, except |nodes|
+  // themselves, so that every path goes through |nodes|. |nodes| must be part
+  // of one path.
+  void RemoveOverlappingNodes(const std::vector<Node*>& nodes);
+
   using LatticePathWithScore = std::pair<std::vector<Node*>, float>;
 
   // Returns Viterbi path. All nodes must be populated in advance.

@@ -656,6 +656,55 @@ TEST(UnigramModelTest, PopulateNodesWithUnusedTest) {
   EXPECT_EQ(0, lattice.begin_nodes(2)[0]->id);
 }
 
+TEST(UnigramModelTest, UserDefinedSymbolsAreNeverSplitTest) {
+  ModelProto model_proto = MakeBaseModelProto();
+  AddPiece(&model_proto, "a", -1.0);    // 3
+  AddPiece(&model_proto, "b", -1.0);    // 4
+  AddPiece(&model_proto, "ab", -1.5);   // 5
+  AddPiece(&model_proto, "<", -1.0);    // 6
+  AddPiece(&model_proto, ">", -1.0);    // 7
+  AddPiece(&model_proto, "a<", -1.0);   // 8
+  AddPiece(&model_proto, "<ab>", 0.0);  // 9
+  AddPiece(&model_proto, "東京", 0.0);  // 10
+  AddPiece(&model_proto, "b>b", 0.0);   // 11
+  for (const int id : {9, 10, 11}) {
+    model_proto.mutable_pieces(id)->set_type(
+        ModelProto::SentencePiece::USER_DEFINED);
+  }
+  const Model model(model_proto);
+
+  const auto user_defined_symbols = [&model](const EncodeResult& result) {
+    std::vector<std::string> symbols;
+    for (const auto& [piece, id] : result) {
+      if (model.IsUserDefined(id)) symbols.emplace_back(piece);
+    }
+    return symbols;
+  };
+
+  // "<ab>" and "b>b" overlap in "<ab>b".
+  for (const absl::string_view input :
+       {"<ab>", "a<ab>ab", "ab東京ab", "<ab>東京<ab>", "<ab>b", "ab>b", "abab"}) {
+    const EncodeResult best = model.Encode(input);
+    const auto expected = user_defined_symbols(best);
+
+    const NBestEncodeResult nbest = model.NBestEncode(input, 100);
+    ASSERT_FALSE(nbest.empty());
+    EXPECT_EQ(best, nbest[0].first);
+    for (const auto& [result, score] : nbest) {
+      EXPECT_EQ(expected, user_defined_symbols(result)) << input;
+    }
+
+    // All paths have almost the same probability with a small theta.
+    for (int i = 0; i < 100; ++i) {
+      EXPECT_EQ(expected, user_defined_symbols(model.SampleEncode(input, 0.01)))
+          << input;
+    }
+  }
+
+  // The rest of the text is still sampled.
+  EXPECT_EQ(4, model.NBestEncode("ab<ab>ab", 100).size());
+}
+
 TEST(UnigramModelTest, ModelNBestTest) {
   ModelProto model_proto = MakeBaseModelProto();
   AddPiece(&model_proto, "a", 0.0);     // 3
