@@ -511,6 +511,17 @@ END:
     }
   }
 
+  // The trainers sum up the frequencies per character, word and sentence. All
+  // of these sums are bounded by the total number of bytes weighted by the
+  // frequencies, so they do not overflow if that total fits in int64_t.
+  int64_t remaining = std::numeric_limits<int64_t>::max();
+  for (const auto& [sentence, freq] : sentences_) {
+    const int64_t size = sentence.size();  // Not zero, see above.
+    RET_CHECK_LE(freq, remaining / size)
+        << "The sum of the frequencies is too large.";
+    remaining -= freq * size;
+  }
+
   // Generates `required_chars_` with trainer_spec_.character_coverage().
   // required_chars_ are always populated to the final vocab.
   if (!trainer_spec_.auto_character_coverage()) {
