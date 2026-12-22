@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/strings/string_view.h"
 #include "model_factory.h"
 #include "sentencepiece_model.pb.h"
 
@@ -415,6 +416,39 @@ TEST(ModelInterfaceTest, SplitIntoWordsSuffixTest) {
     EXPECT_EQ(WS, v[1]);
     EXPECT_EQ("hello" WS, v[2]);
     EXPECT_EQ(WS, v[3]);
+  }
+}
+
+// A normalized sentence can be longer than 2 GiB, as normalization rules can
+// expand a short input line. The remaining length must not be truncated to
+// int while the text is split.
+TEST(ModelInterfaceTest, SplitIntoWordsLongerThanIntMaxTest) {
+  if (sizeof(size_t) < 8) {
+    GTEST_SKIP() << "needs a 64-bit size_t";
+  }
+
+  // 2^31 bytes of a 4-byte character, then a whitespace and one more letter.
+  constexpr absl::string_view kEmoji = "\xf0\x9f\x98\x80";  // U+1F600
+  constexpr size_t kHeadSize = size_t{1} << 31;
+  std::string text;
+  text.reserve(kHeadSize + 4);
+  while (text.size() < kHeadSize) text.append(kEmoji.data(), kEmoji.size());
+  text.append(WS "b");
+
+  {
+    const auto v = SplitIntoWords(text);
+    ASSERT_EQ(2, v.size());
+    EXPECT_EQ(kHeadSize, v[0].size());
+    EXPECT_EQ(text.data(), v[0].data());
+    EXPECT_EQ(WS "b", v[1]);
+  }
+
+  {
+    const auto v = SplitIntoWords(text, true);
+    ASSERT_EQ(2, v.size());
+    EXPECT_EQ(kHeadSize + 3, v[0].size());
+    EXPECT_EQ(text.data(), v[0].data());
+    EXPECT_EQ("b", v[1]);
   }
 }
 
