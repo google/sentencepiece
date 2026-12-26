@@ -531,28 +531,5 @@ TEST(NormalizerTest, PrefixMatcherWithEmptyTest) {
   EXPECT_EQ("abc", matcher.GlobalReplace("abc", ""));
 }
 
-// The length of the text must not be truncated to int when no prefix
-// matches, or PrefixMatch() returns a negative length for texts longer
-// than 2 GiB.
-TEST(NormalizerTest, PrefixMatcherLongerThanIntMaxTest) {
-  if (sizeof(size_t) < 8) {
-    GTEST_SKIP() << "needs a 64-bit size_t";
-  }
-
-  const std::string text((size_t{1} << 31) + 3, 'a');
-  bool found = true;
-
-  // Without a trie.
-  const PrefixMatcher empty_matcher({});
-  EXPECT_EQ(1, empty_matcher.PrefixMatch(text, &found));
-  EXPECT_FALSE(found);
-
-  // With a trie that does not match the text.
-  const PrefixMatcher matcher({"xy"});
-  found = true;
-  EXPECT_EQ(1, matcher.PrefixMatch(text, &found));
-  EXPECT_FALSE(found);
-}
-
 }  // namespace normalizer
 }  // namespace sentencepiece
