@@ -1,5 +1,4 @@
 import os
-import sys
 import csv
 import io
 import importlib.resources
@@ -729,7 +728,10 @@ class _LogStream:
     def __init__(self, ostream=None):
         self.ostream = ostream
         if self.ostream is not None:
-            self.orig_stream_fileno = sys.stderr.fileno()
+            # The C++ code logs to file descriptor 2. Do not ask sys.stderr for
+            # it: Jupyter and pytest replace sys.stderr, and the fileno() of the
+            # replacement raises or returns another descriptor.
+            self.orig_stream_fileno = 2
 
     def __enter__(self):
         if self.ostream is not None:

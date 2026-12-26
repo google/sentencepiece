@@ -22,6 +22,7 @@ import os
 import pathlib
 import pickle
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -607,6 +608,47 @@ class TestSentencepieceProcessor(unittest.TestCase):
       self.assertNotEqual(sp.piece_to_id('</s>'), sp.unk_id())
       self.assertEqual(sp.encode('<s> </s>', out_type=str),
                          ['▁', '<s>', '▁', '</s>'])
+
+  def test_train_logstream_with_replaced_stderr(self):
+    # Jupyter replaces sys.stderr with an object whose fileno() raises
+    # (Windows) or returns a copy of the original descriptor (Linux).
+    # Runs in a subprocess, since logstream redirects the whole process.
+    script = """
+import io, os, sys
+import sentencepiece as spm
+
+class ReplacedStderr(io.StringIO):
+  def fileno(self):
+    return os.dup(2) if sys.argv[1] == 'copy' else super().fileno()
+
+sys.stderr = ReplacedStderr()
+with open(sys.argv[3], 'w') as f:
+  spm.SentencePieceTrainer.train(
+      input=sys.argv[2],
+      model_writer=io.BytesIO(),
+      vocab_size=1000,
+      logstream=f,
+  )
+os.write(2, b'restored')
+"""
+    for fileno in ['raises', 'copy']:
+      with self.subTest(fileno=fileno), tempfile.TemporaryDirectory() as tmp_dir:
+        log_file = os.path.join(tmp_dir, 'train.log')
+        result = subprocess.run(
+            [
+                sys.executable,
+                '-c',
+                script,
+                fileno,
+                os.path.join(data_dir, 'botchan.txt'),
+                log_file,
+            ],
+            stderr=subprocess.PIPE,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b'restored')
+        with open(log_file, 'rb') as f:
+          self.assertIn(b'Starts training with', f.read())
 
   def test_serialized_proto(self):
     text = 'I saw a girl with a telescope.'
