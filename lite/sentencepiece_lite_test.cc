@@ -1967,6 +1967,40 @@ TEST(SentencePieceLiteTest, BpeInitialSingleCharFiltersInvisiblePieceTypes) {
   EXPECT_EQ(ids, std::vector<int>({0}));
 }
 
+TEST_P(SentencePieceLiteTest, SampleUnigramPreservesUserDefinedPieces) {
+  if (GetParam() != "unigram") return;
+  ::sentencepiece::ModelProto proto = proto_;
+  const int short_id = proto.pieces_size();
+  for (const char* token : {"<hold>", "<hold>more"}) {
+    auto* piece = proto.add_pieces();
+    piece->set_piece(token);
+    piece->set_type(::sentencepiece::ModelProto::SentencePiece::USER_DEFINED);
+    piece->set_score(0.0f);
+  }
+  auto bytes = ::sentencepiece::lite::ToFlatbuffer(proto);
+  ASSERT_TRUE(bytes.ok()) << bytes.status();
+  SentencePieceLiteProcessor processor(*bytes);
+  ASSERT_EQ(processor.status(), StatusCode::kOk);
+
+  // A large positive perturbation per piece favors splitting at every step.
+  auto sampler = [] { return 0.99999f; };
+  std::vector<int> ids;
+  std::vector<std::string_view> pieces;
+  ASSERT_EQ(processor.SampleNormalized("a<hold>more<hold>b", 10.0f, sampler,
+                                       &ids, &pieces),
+            StatusCode::kOk);
+  EXPECT_EQ(pieces, std::vector<std::string_view>(
+                        {"a", "<hold>more", "<hold>", "b"}));
+  ASSERT_EQ(ids.size(), 4);
+  EXPECT_EQ(ids[1], short_id + 1);
+  EXPECT_EQ(ids[2], short_id);
+
+  ASSERT_EQ(processor.SampleNormalized("<hold><hold>more", 10.0f, sampler,
+                                       &ids, nullptr),
+            StatusCode::kOk);
+  EXPECT_EQ(ids, std::vector<int>({short_id, short_id + 1}));
+}
+
 TEST_P(SentencePieceLiteTest, SkipNormalizationForUserDefinedPieces) {
   ::sentencepiece::ModelProto proto = proto_;
   // Fullwidth "＜ＵＳＥＲ＞" which nmt_nfkc would normally normalize to ASCII
