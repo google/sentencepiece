@@ -628,9 +628,17 @@ TEST(SentencepieceProcessorTest, NBestEncodeSpecialPiecesAndByteFallbackTest) {
 
     NBestSentencePieceText nbest_ud;
     ABSL_ASSERT_OK(fb_sp.NBestEncode("<UD>", 5, &nbest_ud));
-    ASSERT_EQ(2, nbest_ud.nbests_size());
+    // Splitting the user-defined symbol is not a valid second segmentation.
+    ASSERT_EQ(1, nbest_ud.nbests_size());
     EXPECT_NEAR(0.3f, nbest_ud.nbests(0).score(), 1e-4f);
-    EXPECT_NEAR(-4.0f, nbest_ud.nbests(1).score(), 1e-4f);
+    ASSERT_EQ(1, nbest_ud.nbests(0).pieces_size());
+    EXPECT_EQ("<UD>", nbest_ud.nbests(0).pieces(0).piece());
+
+    std::vector<std::string> sampled;
+    ABSL_ASSERT_OK(fb_sp.SampleEncode("AB<UD><UD>", -1, 4.0f, &sampled));
+    ASSERT_GE(sampled.size(), 2);
+    EXPECT_EQ("<UD>", sampled[sampled.size() - 2]);
+    EXPECT_EQ("<UD>", sampled.back());
   }
 }
 
