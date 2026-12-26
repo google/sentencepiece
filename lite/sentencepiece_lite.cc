@@ -1205,7 +1205,33 @@ void Model::EncodeChunk(std::string_view chunk, std::vector<int>* ids,
       }
     }
     EncodeBPE(chunk, ids, pieces, alpha, uniform_sampler);
-  } else {
+    return;
+  }
+
+  // Keep the longest user-defined match out of the sampled lattice. A score
+  // bonus alone cannot prevent Gumbel noise from splitting it, or another
+  // piece from crossing its boundary. As in BPE, scan at UTF-8 boundaries.
+  if (uniform_sampler != nullptr && alpha > 0.0f &&
+      prefix_matcher_trie_.has_array()) {
+    StringScanner scanner(chunk);
+    while (!scanner.empty()) {
+      const auto [id, len] =
+          prefix_matcher_trie_.longest_prefix_lookup(scanner.remaining_view());
+      if (len == 0 || !IsUserDefined(id)) {
+        scanner.Advance(scanner.NextLen());
+        continue;
+      }
+      const size_t prefix_len = chunk.size() - scanner.remaining();
+      if (prefix_len > 0) {
+        EncodeUnigram(chunk.substr(0, prefix_len), ids, pieces, alpha,
+                      uniform_sampler);
+      }
+      EmitPiece(id, scanner.remaining_view().substr(0, len), ids, pieces);
+      scanner.Advance(len);
+      chunk = scanner.remaining_view();
+    }
+  }
+  if (!chunk.empty()) {
     EncodeUnigram(chunk, ids, pieces, alpha, uniform_sampler);
   }
 }
