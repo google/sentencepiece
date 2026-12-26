@@ -609,6 +609,18 @@ class TestSentencepieceProcessor(unittest.TestCase):
       self.assertEqual(sp.encode('<s> </s>', out_type=str),
                          ['▁', '<s>', '▁', '</s>'])
 
+  def test_train_arg_string_with_kwargs(self):
+    with self.assertRaisesRegex(ValueError, 'vocab_size, model_writer'):
+      spm.SentencePieceTrainer.train(
+          '--input=' + os.path.join(data_dir, 'botchan.txt'),
+          vocab_size=1000,
+          model_writer=io.BytesIO(),
+      )
+
+  def test_train_non_string_arg(self):
+    with self.assertRaisesRegex(TypeError, 'got dict'):
+      spm.SentencePieceTrainer.train({'input': 'botchan.txt'}, vocab_size=1000)
+
   def test_train_logstream_with_replaced_stderr(self):
     # Jupyter replaces sys.stderr with an object whose fileno() raises
     # (Windows) or returns a copy of the original descriptor (Linux).

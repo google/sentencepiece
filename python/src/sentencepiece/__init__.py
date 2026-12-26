@@ -753,7 +753,13 @@ class _LogStream:
 class SentencePieceTrainer:
     @staticmethod
     def _Train(arg=None, **kwargs):
-        if arg is not None and isinstance(arg, str):
+        if arg is not None:
+            if not isinstance(arg, str):
+                raise TypeError(f'arg must be a str, got {type(arg).__name__}')
+            if kwargs:
+                raise ValueError(
+                    'keyword arguments cannot be combined with an argument string: '
+                    + ', '.join(kwargs))
             return _sentencepiece.SentencePieceTrainer._TrainFromString(arg)
 
         def _encode(value):
