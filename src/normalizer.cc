@@ -362,7 +362,8 @@ int PrefixMatcher::PrefixMatch(absl::string_view w, bool* found) const {
 
   if (trie_ == nullptr) {
     if (found) *found = false;
-    return std::min<int>(w.size(), string_util::OneCharLen(w.data()));
+    return static_cast<int>(
+        std::min<size_t>(w.size(), string_util::OneCharLen(w.data())));
   }
 
   constexpr int kResultSize = 64;
@@ -373,7 +374,8 @@ int PrefixMatcher::PrefixMatch(absl::string_view w, bool* found) const {
 
   if (found) *found = (num_nodes > 0);
   if (num_nodes == 0) {
-    return std::min<int>(w.size(), string_util::OneCharLen(w.data()));
+    return static_cast<int>(
+        std::min<size_t>(w.size(), string_util::OneCharLen(w.data())));
   }
 
   int mblen = 0;

@@ -221,8 +221,10 @@ std::vector<absl::string_view> SplitIntoWords(absl::string_view text,
       result.emplace_back(begin, 0);
     }
     while (begin < end) {
-      const int mblen =
-          std::min<int>(string_util::OneCharLen(begin), end - begin);
+      // Takes the minimum in size_t, as more than 2 GiB can be left and
+      // `end - begin` would be truncated to a negative int.
+      const size_t mblen =
+          std::min<size_t>(string_util::OneCharLen(begin), end - begin);
       const bool is_ws = absl::string_view(begin, mblen) == kSpaceSymbol;
 
       if (is_ws) {  // keep track of sequences consecutive ws tokens.
@@ -245,8 +247,10 @@ std::vector<absl::string_view> SplitIntoWords(absl::string_view text,
     }
   } else {
     while (begin < end) {
-      const int mblen =
-          std::min<int>(string_util::OneCharLen(begin), end - begin);
+      // Takes the minimum in size_t, as more than 2 GiB can be left and
+      // `end - begin` would be truncated to a negative int.
+      const size_t mblen =
+          std::min<size_t>(string_util::OneCharLen(begin), end - begin);
       bool is_ws = absl::string_view(begin, mblen) == kSpaceSymbol;
 
       // if is whitespace (and not in sequence if allow_ws_only_pieces is True)
