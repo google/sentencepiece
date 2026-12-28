@@ -796,7 +796,7 @@ class Model {
   }
 
   int piece_type(int id) const { return static_cast<int>(types_[id]); }
-  int vocab_size() const { return model_proto_->pieces()->size(); }
+  int vocab_size() const { return pieces_->size(); }
   int model_type() const { return static_cast<int>(model_type_); }
   int unk_id() const { return unk_id_; }
   int bos_id() const { return bos_id_; }
@@ -917,6 +917,9 @@ class Model {
 
   Normalizer normalizer_;
   const ModelProto* model_proto_ = nullptr;
+  // `model_proto_->pieces()`, kept to skip the vtable lookup for every id.
+  const flatbuffers::Vector<flatbuffers::Offset<flatbuffers::String>>* pieces_ =
+      nullptr;
   StatusCode status_ = StatusCode::kFailedPrecondition;
   DoubleArray pieces_trie_;
   DoubleArray prefix_matcher_trie_;
@@ -973,7 +976,8 @@ StatusCode Model::Initialize(std::string_view model_buffer) {
     return StatusCode::kInvalidArgument;
   }
 
-  const size_t vocab_size = model_proto_->pieces()->size();
+  pieces_ = model_proto_->pieces();
+  const size_t vocab_size = pieces_->size();
 
   unk_id_ = model_proto_->unk_id();
   bos_id_ = model_proto_->bos_id();
@@ -1040,7 +1044,7 @@ StatusCode Model::Initialize(std::string_view model_buffer) {
   // `pieces` and `pieces_trie_` must agree 1-to-1.
   max_piece_len_ = 0;
   for (size_t i = 0; i < vocab_size; ++i) {
-    const auto* piece_obj = model_proto_->pieces()->Get(i);
+    const auto* piece_obj = pieces_->Get(i);
     if (piece_obj == nullptr || piece_obj->size() > kMaxPieceLength) {
       return StatusCode::kInternal;
     }
@@ -1125,7 +1129,7 @@ int Model::PieceToId(std::string_view piece) const {
 
 std::string_view Model::IdToPiece(int id) const {
   assert(id >= 0 && id < vocab_size());
-  const auto* s = model_proto_->pieces()->Get(id);
+  const auto* s = pieces_->Get(id);
   return std::string_view(s->c_str(), s->size());
 }
 
