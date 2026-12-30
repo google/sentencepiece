@@ -2008,70 +2008,85 @@ StatusCode SentencePieceLiteProcessor::Decode(
   bool strip_bos_ws = model.add_dummy_prefix() || remove_extra_ws;
   const bool has_internal_space_symbol = model.has_non_leading_space_symbol();
 
-  for (size_t i = 0; i < ids_size; ++i) {
-    const uint32_t uid = static_cast<uint32_t>(ids_data[i]);
-    if (uid >= vocab_size) [[unlikely]] {
-      output->clear();
-      if (pieces != nullptr) pieces->clear();
-      return StatusCode::kOutOfRange;
+  // Batch piece lookups to overlap cache misses; use a plain struct rather
+  // than string_view to avoid zero-initializing on short calls.
+  struct Piece {
+    const char* data;
+    size_t size;
+  };
+  Piece block[16];
+  for (size_t base = 0; base < ids_size; base += std::size(block)) {
+    const size_t block_size = std::min(std::size(block), ids_size - base);
+    for (size_t j = 0; j < block_size; ++j) {
+      const uint32_t uid = static_cast<uint32_t>(ids_data[base + j]);
+      if (uid >= vocab_size) [[unlikely]] {
+        output->clear();
+        if (pieces != nullptr) pieces->clear();
+        return StatusCode::kOutOfRange;
+      }
+      const auto* s = pieces_vec->Get(uid);
+      block[j] = {s->c_str(), s->size()};
     }
-
-    const int8_t type = types[uid];
-    if (type != PieceType_NORMAL) {
-      if (type == PieceType_BYTE) {
-        if (const int byte = model.IdToByte(static_cast<int>(uid)); byte >= 0) {
-          if (accumulated_bytes.empty()) {
-            first_byte_index = i;
+    for (size_t j = 0; j < block_size; ++j) {
+      const size_t i = base + j;
+      const uint32_t uid = static_cast<uint32_t>(ids_data[i]);
+      const int8_t type = types[uid];
+      if (type != PieceType_NORMAL) {
+        if (type == PieceType_BYTE) {
+          if (const int byte = model.IdToByte(static_cast<int>(uid));
+              byte >= 0) {
+            if (accumulated_bytes.empty()) {
+              first_byte_index = i;
+            }
+            accumulated_bytes.push_back(static_cast<unsigned char>(byte));
+            continue;
           }
-          accumulated_bytes.push_back(static_cast<unsigned char>(byte));
+        } else if (type == PieceType_CONTROL) {
+          if (!accumulated_bytes.empty()) flush_bytes();
+          set_offset(i, output->size(), output->size());
+          continue;
+        } else if (type == PieceType_UNKNOWN) {
+          if (!accumulated_bytes.empty()) flush_bytes();
+          const size_t begin_pos = output->size();
+          output->append(model.unk_surface());
+          set_offset(i, begin_pos, output->size());
+          strip_bos_ws = false;
           continue;
         }
-      } else if (type == PieceType_CONTROL) {
-        if (!accumulated_bytes.empty()) flush_bytes();
-        set_offset(i, output->size(), output->size());
-        continue;
-      } else if (type == PieceType_UNKNOWN) {
-        if (!accumulated_bytes.empty()) flush_bytes();
-        const size_t begin_pos = output->size();
-        output->append(model.unk_surface());
-        set_offset(i, begin_pos, output->size());
-        strip_bos_ws = false;
-        continue;
       }
-    }
 
-    if (!accumulated_bytes.empty()) flush_bytes();
+      if (!accumulated_bytes.empty()) flush_bytes();
 
-    const auto* s = pieces_vec->Get(uid);
-    std::string_view piece_view(s->c_str(), s->size());
-    if (strip_bos_ws) {
-      // Match canonical: stop stripping once any output is emitted, and keep
-      // stripping consecutive leading space tokens only when
-      // remove_extra_whitespaces is enabled.
-      if (!output->empty()) {
-        strip_bos_ws = false;
-      } else if (piece_view.starts_with(kSpaceSymbol)) {
-        piece_view.remove_prefix(kSpaceSymbol.size());
-        if (!remove_extra_ws) strip_bos_ws = false;
+      std::string_view piece_view(block[j].data, block[j].size);
+      if (strip_bos_ws) {
+        // Match canonical: stop stripping once any output is emitted, and keep
+        // stripping consecutive leading space tokens only when
+        // remove_extra_whitespaces is enabled.
+        if (!output->empty()) {
+          strip_bos_ws = false;
+        } else if (piece_view.starts_with(kSpaceSymbol)) {
+          piece_view.remove_prefix(kSpaceSymbol.size());
+          if (!remove_extra_ws) strip_bos_ws = false;
+        }
       }
-    }
 
-    const size_t begin_pos = output->size();
-    if (piece_view.starts_with(kSpaceSymbol)) {
-      output->push_back(' ');
-      piece_view.remove_prefix(kSpaceSymbol.size());
-    }
-    if (has_internal_space_symbol) {
-      // Replace internal U+2581 with ' '.
-      size_t pos;
-      while ((pos = piece_view.find(kSpaceSymbol)) != piece_view.npos) {
-        output->append(piece_view.data(), pos);
+      const size_t begin_pos = output->size();
+      if (piece_view.starts_with(kSpaceSymbol)) {
         output->push_back(' ');
-        piece_view.remove_prefix(pos + kSpaceSymbol.size());
+        piece_view.remove_prefix(kSpaceSymbol.size());
       }
+      if (has_internal_space_symbol) {
+        // Replace internal U+2581 with ' '.
+        size_t pos;
+        while ((pos = piece_view.find(kSpaceSymbol)) != piece_view.npos) {
+          output->append(piece_view.data(), pos);
+          output->push_back(' ');
+          piece_view.remove_prefix(pos + kSpaceSymbol.size());
+        }
+      }
+      output->append(piece_view.data(), piece_view.size());
+      set_offset(i, begin_pos, output->size());
     }
-    output->append(piece_view.data(), piece_view.size());
-    set_offset(i, begin_pos, output->size());
   }
 
   if (!accumulated_bytes.empty()) flush_bytes();
