@@ -2006,6 +2006,33 @@ os.write(2, b'restored')
     sp = spm.SentencePieceNormalizer(normalizer_spec=raw_spec)
     self.assertEqual('abc', sp.normalize('ＡＢＣ'))
 
+  def test_encode_legacy_positional_out_type(self):
+    sp = self.sp_
+    text = 'Hello world.'
+    for encode in (sp.encode, sp.Encode):
+      self.assertEqual(encode(text, str), encode(text, out_type=str))
+      self.assertEqual(encode(text, int), encode(text, return_type=int))
+      self.assertEqual(
+          encode(text, None, True, True),
+          encode(text, add_bos=True, add_eos=True))
+      self.assertEqual(
+          encode(text, str, True, False),
+          encode(text, return_type=str, add_bos=True, add_eos=False))
+
+  def test_nbest_encode_legacy_positional_out_type(self):
+    sp = self.sp_
+    text = 'Hello world.'
+    for encode in (sp.nbest_encode, sp.NBestEncode):
+      self.assertEqual(
+          encode(text, str, nbest_size=2),
+          encode(text, out_type=str, nbest_size=2))
+      self.assertEqual(
+          encode(text, int, True, False, nbest_size=2),
+          encode(text, return_type=int, add_bos=True, add_eos=False, nbest_size=2))
+      self.assertEqual(
+          encode(text, None, True, True, nbest_size=2),
+          encode(text, add_bos=True, add_eos=True, nbest_size=2))
+
   def test_encode_return_type_explicit(self):
     sp = self.sp_
     text_str = 'hello world'
