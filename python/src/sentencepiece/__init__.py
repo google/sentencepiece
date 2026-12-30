@@ -283,6 +283,7 @@ class SentencePieceProcessor:
 
     def Encode(self,
                input,
+               return_type=None,
                add_bos=None,
                add_eos=None,
                reverse=None,
@@ -292,7 +293,6 @@ class SentencePieceProcessor:
                alpha=None,
                num_threads=None,
                thread_pool=None,
-               return_type=None,
                out_type=None,
                return_bytes=None):
         return_type = self._resolve_return_type(return_type, out_type)
@@ -416,12 +416,12 @@ class SentencePieceProcessor:
 
     def NBestEncode(self,
                     input,
+                    return_type=None,
                     add_bos=None,
                     add_eos=None,
                     reverse=None,
                     emit_unk_piece=None,
                     nbest_size=None,
-                    return_type=None,
                     out_type=None):
         return_type = self._resolve_return_type(return_type, out_type)
         if add_bos is None:
