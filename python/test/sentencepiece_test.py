@@ -568,6 +568,36 @@ class TestSentencepieceProcessor(unittest.TestCase):
           [sp2.id_to_piece(i) for i in range(sp2.get_piece_size())],
       )
 
+  def test_train_iterable(self):
+    sentences = ['hello world', 'this is a test'] * 10
+
+    class Corpus:
+
+      def __iter__(self):
+        return iter(sentences)
+
+    def train(sentence_iterator):
+      model = io.BytesIO()
+      spm.SentencePieceTrainer.train(
+          sentence_iterator=sentence_iterator,
+          model_writer=model,
+          vocab_size=20,
+          hard_vocab_limit=False,
+      )
+      sp = spm.SentencePieceProcessor(model_proto=model.getvalue())
+      return [sp.id_to_piece(i) for i in range(sp.get_piece_size())]
+
+    expected = train(iter(sentences))
+    for iterable in (sentences, tuple(sentences), Corpus()):
+      with self.subTest(type=type(iterable).__name__):
+        self.assertEqual(expected, train(iterable))
+
+    # A single text is not a corpus: do not train on its characters.
+    for text in ('hello world', b'hello world'):
+      with self.subTest(type=type(text).__name__):
+        with self.assertRaisesRegex(TypeError, 'not a single str or bytes'):
+          train(text)
+
   def test_train_kwargs(self):
     with tempfile.TemporaryDirectory() as tmp_dir:
       model_prefix = os.path.join(tmp_dir, 'm')
