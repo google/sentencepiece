@@ -42,6 +42,8 @@
 #endif
 
 #include "flatbuffers/base.h"
+#include "flatbuffers/buffer.h"
+#include "flatbuffers/string.h"
 #include "flatbuffers/vector.h"
 #include "flatbuffers/verifier.h"
 #include "sentencepiece_lite_generated.h"
@@ -747,6 +749,9 @@ uint64_t NextModelInstanceId() {
 
 class Model {
  public:
+  using PieceVector =
+      flatbuffers::Vector<flatbuffers::Offset<flatbuffers::String>>;
+
   explicit Model(std::string_view model_buffer);
 
   StatusCode status() const { return status_; }
@@ -758,7 +763,11 @@ class Model {
               const FunctionRef<float()>* uniform_sampler = nullptr) const;
 
   int PieceToId(std::string_view piece) const;
-  std::string_view IdToPiece(int id) const;
+  std::string_view IdToPiece(int id) const {
+    assert(id >= 0 && id < vocab_size());
+    const auto* s = pieces_->Get(id);
+    return std::string_view(s->c_str(), s->size());
+  }
   // FlatBuffers stores scalar values in little-endian wire format. When reading
   // through raw pointers (scores_ / int_scores_), EndianScalar byte-swaps the
   // values on big-endian hosts while remaining a no-op on little-endian hosts.
@@ -797,6 +806,8 @@ class Model {
 
   int piece_type(int id) const { return static_cast<int>(types_[id]); }
   int vocab_size() const { return pieces_->size(); }
+  const PieceVector* pieces() const { return pieces_; }
+  const int8_t* types() const { return types_; }
   int model_type() const { return static_cast<int>(model_type_); }
   int unk_id() const { return unk_id_; }
   int bos_id() const { return bos_id_; }
@@ -966,9 +977,7 @@ class Model {
 
   Normalizer normalizer_;
   const ModelProto* model_proto_ = nullptr;
-  // `model_proto_->pieces()`, kept to skip the vtable lookup for every id.
-  const flatbuffers::Vector<flatbuffers::Offset<flatbuffers::String>>* pieces_ =
-      nullptr;
+  const PieceVector* pieces_ = nullptr;
   StatusCode status_ = StatusCode::kFailedPrecondition;
   DoubleArray pieces_trie_;
   DoubleArray prefix_matcher_trie_;
@@ -985,7 +994,7 @@ class Model {
   ModelType model_type_ = ModelType_UNIGRAM;
   const float* scores_ = nullptr;
   const int32_t* int_scores_ = nullptr;
-  const signed char* types_ = nullptr;
+  const int8_t* types_ = nullptr;
   size_t max_piece_len_ = 0;
 
   // `byte_to_id_[x]` (which equals `byte_fallback_start_id_ + x`) stores the
@@ -1174,12 +1183,6 @@ std::string_view Model::unk_surface() const {
 int Model::PieceToId(std::string_view piece) const {
   const int id = pieces_trie_.exact_lookup(piece);
   return id == -1 ? unk_id_ : id;
-}
-
-std::string_view Model::IdToPiece(int id) const {
-  assert(id >= 0 && id < vocab_size());
-  const auto* s = pieces_->Get(id);
-  return std::string_view(s->c_str(), s->size());
 }
 
 void Model::EncodeChunk(std::string_view chunk, std::vector<int>* ids,
@@ -1937,15 +1940,17 @@ StatusCode SentencePieceLiteProcessor::Decode(
     Span<const int> ids, std::string* output,
     std::vector<std::string_view>* pieces) const {
   LITE_RETURN_IF_ERROR(CheckArgs(model_.get(), output != nullptr, ids.size()));
+  const int* const ids_data = ids.data();
+  const size_t ids_size = ids.size();
   output->clear();
-  output->reserve(ids.size());
-  if (pieces != nullptr) pieces->assign(ids.size(), std::string_view());
+  output->reserve(ids_size);
+  if (pieces != nullptr) pieces->assign(ids_size, std::string_view());
 
   // Store temporary byte offsets in pieces->data() via reinterpret_cast to
   // avoid heap allocations and resolve them to string_views after decoding.
   // +1/-1 offset prevents 0x0 nullptr assertions in libc++ std::string_view
   // hardening.
-  auto set_offset = [&](size_t idx, size_t begin, size_t end) {
+  auto set_offset = [pieces](size_t idx, size_t begin, size_t end) {
     if (pieces != nullptr) {
       (*pieces)[idx] = std::string_view(
           reinterpret_cast<const char*>(static_cast<uintptr_t>(begin + 1)),
@@ -1956,7 +1961,11 @@ StatusCode SentencePieceLiteProcessor::Decode(
   InlineVector<unsigned char, 64> accumulated_bytes;
   size_t first_byte_index = 0;
 
-  auto flush_bytes = [&]() {
+  // Keep the !accumulated_bytes.empty() guard at each call site. Clang emits
+  // flush_bytes out of line, so checking inline skips a call on normal tokens.
+  // Capture output and pieces by value to avoid pinning them to stack slots.
+  auto flush_bytes = [&accumulated_bytes, &first_byte_index, output, pieces,
+                      set_offset]() {
     if (accumulated_bytes.empty()) return;
     size_t offset = 0;
     while (offset < accumulated_bytes.size()) {
@@ -1991,83 +2000,81 @@ StatusCode SentencePieceLiteProcessor::Decode(
     accumulated_bytes.clear();
   };
 
-  bool is_bos_ws = true;
-  bool bos_ws_seen = false;
-  const bool add_dummy_prefix = model_->add_dummy_prefix();
-  const bool remove_extra_whitespaces = model_->remove_extra_whitespaces();
-  const bool has_internal_space_symbol = model_->has_non_leading_space_symbol();
+  const Model& model = *model_;
+  const Model::PieceVector* const pieces_vec = model.pieces();
+  const int8_t* const types = model.types();
+  const uint32_t vocab_size = static_cast<uint32_t>(pieces_vec->size());
+  const bool remove_extra_ws = model.remove_extra_whitespaces();
+  bool strip_bos_ws = model.add_dummy_prefix() || remove_extra_ws;
+  const bool has_internal_space_symbol = model.has_non_leading_space_symbol();
 
-  const int vocab_size = model_->vocab_size();
-  for (size_t i = 0; i < ids.size(); ++i) {
-    const int id = ids[i];
-    if (id < 0 || id >= vocab_size) {
+  for (size_t i = 0; i < ids_size; ++i) {
+    const uint32_t uid = static_cast<uint32_t>(ids_data[i]);
+    if (uid >= vocab_size) [[unlikely]] {
       output->clear();
       if (pieces != nullptr) pieces->clear();
       return StatusCode::kOutOfRange;
     }
-    if (model_->IsUnknown(id)) {
-      flush_bytes();
-      const size_t begin_pos = output->size();
-      output->append(model_->unk_surface());
-      set_offset(i, begin_pos, output->size());
-      is_bos_ws = false;
-      continue;
-    }
 
-    if (const int byte = model_->IdToByte(id); byte >= 0) {
-      if (accumulated_bytes.empty()) {
-        first_byte_index = i;
-      }
-      accumulated_bytes.push_back(static_cast<unsigned char>(byte));
-    } else {
-      flush_bytes();
-
-      if (model_->IsControl(id)) {
+    const int8_t type = types[uid];
+    if (type != PieceType_NORMAL) {
+      if (type == PieceType_BYTE) {
+        if (const int byte = model.IdToByte(static_cast<int>(uid)); byte >= 0) {
+          if (accumulated_bytes.empty()) {
+            first_byte_index = i;
+          }
+          accumulated_bytes.push_back(static_cast<unsigned char>(byte));
+          continue;
+        }
+      } else if (type == PieceType_CONTROL) {
+        if (!accumulated_bytes.empty()) flush_bytes();
         set_offset(i, output->size(), output->size());
         continue;
+      } else if (type == PieceType_UNKNOWN) {
+        if (!accumulated_bytes.empty()) flush_bytes();
+        const size_t begin_pos = output->size();
+        output->append(model.unk_surface());
+        set_offset(i, begin_pos, output->size());
+        strip_bos_ws = false;
+        continue;
       }
-
-      // Match canonical: clear is_bos_ws BEFORE stripping, based on whether
-      // we've already seen a bos_ws or any non-empty output.
-      if (bos_ws_seen || !output->empty()) {
-        is_bos_ws = false;
-      }
-
-      const std::string_view piece = model_->IdToPiece(id);
-      std::string_view piece_view = piece;
-      if (is_bos_ws && (add_dummy_prefix || remove_extra_whitespaces)) {
-        const bool consumed = piece_view.starts_with(kSpaceSymbol);
-        if (consumed) {
-          piece_view.remove_prefix(kSpaceSymbol.size());
-        }
-        // Match canonical: if remove_extra_whitespaces, don't set bos_ws_seen
-        // so is_bos_ws stays true for the next token (keeps stripping).
-        // Otherwise set bos_ws_seen so is_bos_ws gets cleared next iteration.
-        if (consumed && !remove_extra_whitespaces) {
-          bos_ws_seen = true;
-        }
-      }
-
-      const size_t begin_pos = output->size();
-      if (piece_view.starts_with(kSpaceSymbol)) {
-        output->push_back(' ');
-        piece_view.remove_prefix(kSpaceSymbol.size());
-      }
-      if (has_internal_space_symbol) {
-        // Replace internal U+2581 with ' '.
-        size_t pos;
-        while ((pos = piece_view.find(kSpaceSymbol)) != piece_view.npos) {
-          output->append(piece_view.data(), pos);
-          output->push_back(' ');
-          piece_view.remove_prefix(pos + kSpaceSymbol.size());
-        }
-      }
-      output->append(piece_view.data(), piece_view.size());
-      set_offset(i, begin_pos, output->size());
     }
+
+    if (!accumulated_bytes.empty()) flush_bytes();
+
+    const auto* s = pieces_vec->Get(uid);
+    std::string_view piece_view(s->c_str(), s->size());
+    if (strip_bos_ws) {
+      // Match canonical: stop stripping once any output is emitted, and keep
+      // stripping consecutive leading space tokens only when
+      // remove_extra_whitespaces is enabled.
+      if (!output->empty()) {
+        strip_bos_ws = false;
+      } else if (piece_view.starts_with(kSpaceSymbol)) {
+        piece_view.remove_prefix(kSpaceSymbol.size());
+        if (!remove_extra_ws) strip_bos_ws = false;
+      }
+    }
+
+    const size_t begin_pos = output->size();
+    if (piece_view.starts_with(kSpaceSymbol)) {
+      output->push_back(' ');
+      piece_view.remove_prefix(kSpaceSymbol.size());
+    }
+    if (has_internal_space_symbol) {
+      // Replace internal U+2581 with ' '.
+      size_t pos;
+      while ((pos = piece_view.find(kSpaceSymbol)) != piece_view.npos) {
+        output->append(piece_view.data(), pos);
+        output->push_back(' ');
+        piece_view.remove_prefix(pos + kSpaceSymbol.size());
+      }
+    }
+    output->append(piece_view.data(), piece_view.size());
+    set_offset(i, begin_pos, output->size());
   }
 
-  flush_bytes();
+  if (!accumulated_bytes.empty()) flush_bytes();
 
   if (pieces != nullptr) {
     // TRICKY: In-place convert stored integer byte offsets to valid memory
