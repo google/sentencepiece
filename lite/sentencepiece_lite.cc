@@ -1242,10 +1242,9 @@ StatusCode Model::PretokenizeAtSafeBoundaries(
   auto trie = char_bigram_trie_.view();
 
   auto get_root_node_pos = [this, &trie](std::string_view piece) -> uint32_t {
-    if (piece.size() == 1) {
-      return root_ascii_table_[static_cast<unsigned char>(piece[0])];
-    }
-    return trie.transition(0U, piece);
+    return trie.transition(
+        root_ascii_table_[static_cast<unsigned char>(piece[0])],
+        piece.substr(1));
   };
 
   StringScanner scanner(normalized);
@@ -1288,19 +1287,13 @@ StatusCode Model::PretokenizeAtSafeBoundaries(
     const char* curr_pos = scanner.data();
     std::string_view curr_char = scanner.ConsumeNext();
 
-    int next_node_pos = -1;
-    if (prev_node_pos != DoubleArray::View::kInvalidNodePos) {
-      uint32_t curr_node = trie.transition(prev_node_pos, curr_char);
-      next_node_pos = trie.leaf_value(curr_node);
-    }
-
-    if (next_node_pos >= 0) {
-      prev_node_pos = static_cast<uint32_t>(next_node_pos);
-    } else {
+    // Avoid a loop-carried dependency on the bigram leaf link.
+    const uint32_t curr_node_pos = get_root_node_pos(curr_char);
+    if (trie.leaf_value(trie.transition(prev_node_pos, curr_char)) < 0) {
       receiver(std::string_view(chunk_start, curr_pos - chunk_start));
       chunk_start = curr_pos;
-      prev_node_pos = get_root_node_pos(curr_char);
     }
+    prev_node_pos = curr_node_pos;
     prev_is_ascii_alpha = false;
   }
 
