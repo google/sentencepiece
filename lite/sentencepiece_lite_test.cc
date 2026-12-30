@@ -17,6 +17,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cfloat>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +27,7 @@
 #include <ios>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -1311,7 +1314,7 @@ TEST_P(SentencePieceLiteTest, SampleNormalizedTest) {
     EXPECT_EQ(det_ids, enc_ids);
     EXPECT_EQ(det_pieces, enc_pieces);
 
-    // 2. With positive sampling temperature/dropout (alpha = 0.5f), running
+    // 2. With positive inverse temperature / dropout (alpha = 0.5f), running
     // multiple trials should yield valid segmentations and demonstrate
     // diversity on non-trivial strings.
     for (int trial = 0; trial < 10; ++trial) {
@@ -2683,6 +2686,331 @@ TEST(SentencePieceLiteTest, SampleNormalizedZeroAlphaSkipsSampler) {
               StatusCode::kOk);
     EXPECT_EQ(calls, 0);
     EXPECT_EQ(sampled_ids, det_ids);
+  }
+}
+
+struct UnigramPieceSpec {
+  std::string_view piece;
+  float score = 0.0f;
+  ::sentencepiece::ModelProto::SentencePiece::Type type =
+      ::sentencepiece::ModelProto::SentencePiece::NORMAL;
+};
+
+SentencePieceLiteProcessor MakeUnigramProcessor(
+    const std::vector<UnigramPieceSpec>& pieces, int unk_id = 0,
+    bool byte_fallback = false, bool skip_char_bigrams = false) {
+  ::sentencepiece::ModelProto proto;
+  auto* trainer_spec = proto.mutable_trainer_spec();
+  trainer_spec->set_model_type(::sentencepiece::TrainerSpec::UNIGRAM);
+  trainer_spec->set_unk_id(unk_id);
+  trainer_spec->set_byte_fallback(byte_fallback);
+  auto* normalizer_spec = proto.mutable_normalizer_spec();
+  normalizer_spec->set_name("identity");
+  normalizer_spec->set_add_dummy_prefix(false);
+
+  using SP = ::sentencepiece::ModelProto::SentencePiece;
+  auto add = [&](std::string_view piece, float score, SP::Type type) {
+    auto* p = proto.add_pieces();
+    p->set_piece(piece.data(), piece.size());
+    p->set_score(score);
+    p->set_type(type);
+  };
+  if (unk_id >= 0) add("<unk>", 0.0f, SP::UNKNOWN);
+  for (const auto& s : pieces) add(s.piece, s.score, s.type);
+  if (byte_fallback) {
+    for (int i = 0; i < 256; ++i) {
+      char buf[16];
+      std::snprintf(buf, sizeof(buf), "<0x%02X>", i);
+      add(buf, 0.0f, SP::BYTE);
+    }
+  }
+
+  ConverterOptions options;
+  options.skip_char_bigrams = skip_char_bigrams;
+  auto fb_or = ToFlatbuffer(proto, options);
+  if (!fb_or.ok()) {
+    ADD_FAILURE() << fb_or.status();
+    return SentencePieceLiteProcessor(std::string_view());
+  }
+  return SentencePieceLiteProcessor(
+      std::make_shared<std::string>(std::move(*fb_or)));
+}
+
+auto MakeDeterministicSampler(uint64_t* state) {
+  return [state]() -> float {
+    *state = *state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<float>(*state >> 40) * (1.0f / 16777216.0f);
+  };
+}
+
+std::string JoinPieces(const std::vector<std::string_view>& pieces) {
+  std::string joined;
+  for (std::string_view p : pieces) joined.append(p.data(), p.size());
+  return joined;
+}
+
+TEST(SentencePieceLiteTest, UnigramSampleNormalizedMatchesExactDistribution) {
+  SentencePieceLiteProcessor processor = MakeUnigramProcessor({
+      {"abc", -1.0f},  // 1
+      {"ab", -2.0f},   // 2
+      {"bc", -2.0f},   // 3
+      {"a", -2.0f},    // 4
+      {"b", -2.0f},    // 5
+      {"c", -2.0f},    // 6
+  });
+  ASSERT_EQ(processor.status(), StatusCode::kOk);
+
+  // All 4 segmentations of "abc" and their exact Unigram log-scores.
+  const std::vector<std::pair<std::vector<int>, double>> paths = {
+      {{1}, -1.0},
+      {{2, 6}, -4.0},
+      {{4, 3}, -4.0},
+      {{4, 5, 6}, -6.0},
+  };
+
+  constexpr int kTrials = 20000;
+  for (const float alpha : {0.1f, 0.5f, 1.0f}) {
+    SCOPED_TRACE(::testing::Message() << "alpha=" << alpha);
+    uint64_t state = 0x123456789ABCDEFULL;
+    auto sampler = MakeDeterministicSampler(&state);
+
+    std::map<std::vector<int>, int> counts;
+    std::vector<int> ids;
+    std::vector<std::string_view> pieces;
+    for (int t = 0; t < kTrials; ++t) {
+      ASSERT_EQ(
+          processor.SampleNormalized("abc", alpha, sampler, &ids, &pieces),
+          StatusCode::kOk);
+      ASSERT_EQ(JoinPieces(pieces), "abc");
+      ++counts[ids];
+    }
+
+    double z = 0.0;
+    for (const auto& [_, score] : paths) {
+      z += std::exp(static_cast<double>(alpha) * score);
+    }
+    EXPECT_EQ(counts.size(), paths.size());
+    for (const auto& [path_ids, score] : paths) {
+      const double expected_prob =
+          std::exp(static_cast<double>(alpha) * score) / z;
+      const double actual_prob =
+          static_cast<double>(counts[path_ids]) / static_cast<double>(kTrials);
+      EXPECT_NEAR(actual_prob, expected_prob, 0.015)
+          << "path=" << ::testing::PrintToString(path_ids);
+    }
+  }
+}
+
+TEST(SentencePieceLiteTest, UnigramSampleNormalizedUtf8AndChunkingParity) {
+  const std::vector<UnigramPieceSpec> vocab = {
+      {"\xE2\x96\x81"
+       "ABC",
+       -1.0f},
+      {"\xE2\x96\x81"
+       "AB",
+       -2.0f},
+      {"C", -2.0f},
+      {"吾輩", -1.5f},
+      {"吾", -2.5f},
+      {"輩", -2.5f},
+  };
+  SentencePieceLiteProcessor chunked =
+      MakeUnigramProcessor(vocab, /*unk_id=*/0, /*byte_fallback=*/false,
+                           /*skip_char_bigrams=*/false);
+  SentencePieceLiteProcessor unchunked =
+      MakeUnigramProcessor(vocab, /*unk_id=*/0, /*byte_fallback=*/false,
+                           /*skip_char_bigrams=*/true);
+  ASSERT_EQ(chunked.status(), StatusCode::kOk);
+  ASSERT_EQ(unchunked.status(), StatusCode::kOk);
+
+  // Includes multi-byte UTF-8 ("▁", Japanese), safe boundaries, and
+  // consecutive unknown characters ("XY") that must merge identically.
+  const std::string input =
+      "\xE2\x96\x81"
+      "ABC!XY!吾輩!\xE2\x96\x81"
+      "ABC";
+  for (const float alpha : {0.1f, 0.5f, 1.0f}) {
+    SCOPED_TRACE(::testing::Message() << "alpha=" << alpha);
+    uint64_t state_a = 0xCAFEBABE12345678ULL;
+    uint64_t state_b = 0xCAFEBABE12345678ULL;
+    for (int trial = 0; trial < 50; ++trial) {
+      std::vector<int> ids_a, ids_b;
+      std::vector<std::string_view> pieces_a, pieces_b;
+      ASSERT_EQ(chunked.SampleNormalized(input, alpha,
+                                         MakeDeterministicSampler(&state_a),
+                                         &ids_a, &pieces_a),
+                StatusCode::kOk);
+      ASSERT_EQ(unchunked.SampleNormalized(input, alpha,
+                                           MakeDeterministicSampler(&state_b),
+                                           &ids_b, &pieces_b),
+                StatusCode::kOk);
+      EXPECT_EQ(ids_a, ids_b);
+      EXPECT_EQ(pieces_a, pieces_b);
+      EXPECT_EQ(JoinPieces(pieces_a), input);
+    }
+  }
+}
+
+TEST(SentencePieceLiteTest,
+     UnigramSampleNormalizedHandlesExtremeAlphaAndBoundarySampler) {
+  SentencePieceLiteProcessor processor =
+      MakeUnigramProcessor({{"ab", -1.0f}, {"a", -3.0f}, {"b", -3.0f}},
+                           /*unk_id=*/-1, /*byte_fallback=*/true);
+  ASSERT_EQ(processor.status(), StatusCode::kOk);
+
+  // Includes an unknown multi-byte character ("猫") to exercise unk_id == -1
+  // with byte fallback.
+  const std::string input = "ab猫ab";
+  std::vector<int> det_ids;
+  std::vector<std::string_view> det_pieces;
+  ASSERT_EQ(processor.EncodeNormalized(input, &det_ids, &det_pieces),
+            StatusCode::kOk);
+
+  // Very large finite alpha must sharpen to deterministic Viterbi without
+  // overflow or crash.
+  for (const float alpha : {1e6f, 1e38f, FLT_MAX}) {
+    SCOPED_TRACE(::testing::Message() << "large alpha=" << alpha);
+    std::vector<int> ids;
+    std::vector<std::string_view> pieces;
+    ASSERT_EQ(processor.SampleNormalized(
+                  input, alpha, []() -> float { return 0.5f; }, &ids, &pieces),
+              StatusCode::kOk);
+    EXPECT_EQ(ids, det_ids);
+    EXPECT_EQ(pieces, det_pieces);
+  }
+
+  // Tiny positive alpha and adversarial sampler outputs must always return a
+  // valid segmentation covering `input`.
+  const std::vector<float> sampler_values = {
+      0.0f,
+      1.0f,
+      -1.0f,
+      2.0f,
+      std::numeric_limits<float>::quiet_NaN(),
+      std::numeric_limits<float>::infinity()};
+  for (const float alpha : {FLT_MIN, 1e-6f, 0.5f, 1e30f}) {
+    for (const float v : sampler_values) {
+      SCOPED_TRACE(::testing::Message() << "alpha=" << alpha << " u=" << v);
+      std::vector<int> ids;
+      std::vector<std::string_view> pieces;
+      ASSERT_EQ(processor.SampleNormalized(
+                    input, alpha, [v]() -> float { return v; }, &ids, &pieces),
+                StatusCode::kOk);
+      ASSERT_EQ(ids.size(), pieces.size());
+      EXPECT_EQ(JoinPieces(pieces), input);
+    }
+  }
+}
+
+TEST(SentencePieceLiteTest,
+     UnigramSampleNormalizedPreservesUserDefinedSymbols) {
+  using SP = ::sentencepiece::ModelProto::SentencePiece;
+  std::vector<UnigramPieceSpec> vocab = {
+      {"<sep>", 0.0f, SP::USER_DEFINED},
+      {"York", 0.0f, SP::USER_DEFINED},
+      {"foo", 0.0f, SP::USER_DEFINED},
+      {"foobar", 0.0f, SP::USER_DEFINED},
+  };
+  for (std::string_view s :
+       {"<", "s", "e", "p", ">", "Yo", "rk", "Y", "o", "r", "k", "f", "b", "a",
+        "c", "ab", "bc", "abc", "bar"}) {
+    vocab.push_back({s, -1.5f});
+  }
+
+  SentencePieceLiteProcessor chunked =
+      MakeUnigramProcessor(vocab, /*unk_id=*/0, /*byte_fallback=*/false,
+                           /*skip_char_bigrams=*/false);
+  SentencePieceLiteProcessor unchunked =
+      MakeUnigramProcessor(vocab, /*unk_id=*/0, /*byte_fallback=*/false,
+                           /*skip_char_bigrams=*/true);
+  ASSERT_EQ(chunked.status(), StatusCode::kOk);
+  ASSERT_EQ(unchunked.status(), StatusCode::kOk);
+
+  const int sep_id = chunked.PieceToId("<sep>");
+  const int york_id = chunked.PieceToId("York");
+  const int foobar_id = chunked.PieceToId("foobar");
+
+  auto extract_ud_ids = [&chunked](const std::vector<int>& ids) {
+    std::vector<int> uds;
+    for (int id : ids) {
+      if (chunked.piece_type(id) == static_cast<int>(PieceType_USER_DEFINED)) {
+        uds.push_back(id);
+      }
+    }
+    return uds;
+  };
+
+  // 1. Multiple USER_DEFINED symbols surrounded by sampleable text.
+  {
+    const std::string input = "abc<sep>abcYorkabc";
+    std::map<std::vector<int>, int> distinct_samples;
+    for (const float alpha : {0.01f, 0.1f}) {
+      SCOPED_TRACE(::testing::Message() << "alpha=" << alpha);
+      uint64_t state_a = 0x1122334455667788ULL;
+      uint64_t state_b = 0x1122334455667788ULL;
+      for (int t = 0; t < 200; ++t) {
+        std::vector<int> ids_a, ids_b;
+        std::vector<std::string_view> pieces_a, pieces_b;
+        ASSERT_EQ(chunked.SampleNormalized(input, alpha,
+                                           MakeDeterministicSampler(&state_a),
+                                           &ids_a, &pieces_a),
+                  StatusCode::kOk);
+        ASSERT_EQ(unchunked.SampleNormalized(input, alpha,
+                                             MakeDeterministicSampler(&state_b),
+                                             &ids_b, &pieces_b),
+                  StatusCode::kOk);
+        EXPECT_EQ(ids_a, ids_b);
+        EXPECT_EQ(pieces_a, pieces_b);
+        EXPECT_EQ(extract_ud_ids(ids_a), (std::vector<int>{sep_id, york_id}));
+        EXPECT_EQ(JoinPieces(pieces_a), input);
+        ++distinct_samples[ids_a];
+      }
+    }
+    EXPECT_GT(distinct_samples.size(), 1U);
+  }
+
+  // 2. Adjacent USER_DEFINED symbols (empty intervening spans), with and
+  // without `pieces`.
+  {
+    const std::string input = "<sep><sep>York";
+    uint64_t state = 0xABCDEF0123456789ULL;
+    for (int t = 0; t < 50; ++t) {
+      std::vector<int> ids;
+      std::vector<std::string_view> pieces;
+      ASSERT_EQ(
+          chunked.SampleNormalized(
+              input, 0.05f, MakeDeterministicSampler(&state), &ids, &pieces),
+          StatusCode::kOk);
+      EXPECT_EQ(ids, (std::vector<int>{sep_id, sep_id, york_id}));
+      EXPECT_EQ(pieces,
+                (std::vector<std::string_view>{"<sep>", "<sep>", "York"}));
+    }
+    std::vector<int> ids_only;
+    ASSERT_EQ(
+        chunked.SampleNormalized(input, 0.05f, MakeDeterministicSampler(&state),
+                                 &ids_only, nullptr),
+        StatusCode::kOk);
+    EXPECT_EQ(ids_only, (std::vector<int>{sep_id, sep_id, york_id}));
+  }
+
+  // 3. Prefix-overlapping USER_DEFINED symbols ("foo" vs "foobar"): longest
+  // prefix match ("foobar") is preserved while surrounding text is sampled.
+  {
+    const std::string input = "abcfoobarabc";
+    uint64_t state = 0x55AA55AA55AA55AAULL;
+    std::map<std::vector<int>, int> distinct_samples;
+    for (int t = 0; t < 200; ++t) {
+      std::vector<int> ids;
+      std::vector<std::string_view> pieces;
+      ASSERT_EQ(
+          chunked.SampleNormalized(
+              input, 0.1f, MakeDeterministicSampler(&state), &ids, &pieces),
+          StatusCode::kOk);
+      EXPECT_EQ(extract_ud_ids(ids), (std::vector<int>{foobar_id}));
+      EXPECT_EQ(JoinPieces(pieces), input);
+      ++distinct_samples[ids];
+    }
+    EXPECT_GT(distinct_samples.size(), 1U);
   }
 }
 

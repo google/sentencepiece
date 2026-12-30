@@ -872,10 +872,59 @@ class Model {
                    const FunctionRef<float()>* uniform_sampler = nullptr) const;
 
  private:
+  template <typename Callback>
+  void ForEachUnigramEdge(std::string_view rem, int mblen,
+                          double unk_penalty_score, Callback&& callback) const {
+    bool has_single_node = false;
+    pieces_trie_.common_prefix_lookup(
+        rem.substr(0, max_piece_len_), [&](int ret, size_t length) {
+          if (IsInvisible(ret)) return;
+          const double score =
+              IsUserDefined(ret) ? GetUserDefinedScore(length) : GetScore(ret);
+          callback(ret, static_cast<int>(length), score);
+          if (!has_single_node && length == static_cast<size_t>(mblen)) {
+            has_single_node = true;
+          }
+        });
+    if (!has_single_node) {
+      callback(unk_id_, mblen, unk_penalty_score);
+    }
+  }
+  // Isolates `USER_DEFINED` symbols via left-to-right longest-prefix matching,
+  // invoking `encode_span` on intervening spans and emitting each matched
+  // `USER_DEFINED` symbol verbatim in between.
+  template <typename EncodeSpan>
+  void EncodeAroundUserDefined(std::string_view normalized,
+                               std::vector<int>* ids,
+                               std::vector<std::string_view>* pieces,
+                               EncodeSpan&& encode_span) const {
+    if (!prefix_matcher_trie_.has_array()) {
+      encode_span(normalized);
+      return;
+    }
+    StringScanner scanner(normalized);
+    const char* span_start = scanner.data();
+    while (!scanner.empty()) {
+      const auto [ud_id, ud_len] = prefix_matcher_trie_.longest_prefix_lookup(
+          scanner.remaining_view().substr(0, max_piece_len_));
+      if (ud_len > 0 && IsUserDefined(ud_id)) {
+        encode_span(std::string_view(span_start, scanner.data() - span_start));
+        EmitPiece(ud_id, std::string_view(scanner.data(), ud_len), ids, pieces);
+        scanner.Advance(ud_len);
+        span_start = scanner.data();
+      } else {
+        scanner.Advance(scanner.NextLen());
+      }
+    }
+    encode_span(std::string_view(span_start, scanner.data() - span_start));
+  }
   void EncodeUnigram(
       std::string_view normalized, std::vector<int>* ids,
       std::vector<std::string_view>* pieces = nullptr, float alpha = 0.0f,
       const FunctionRef<float()>* uniform_sampler = nullptr) const;
+  void SampleUnigram(std::string_view normalized, std::vector<int>* ids,
+                     std::vector<std::string_view>* pieces, float alpha,
+                     const FunctionRef<float()>& uniform_sampler) const;
   void EncodeBPE(std::string_view normalized, std::vector<int>* ids,
                  std::vector<std::string_view>* pieces = nullptr,
                  float alpha = 0.0f,
@@ -1154,9 +1203,16 @@ void Model::Encode(std::string_view normalized, std::vector<int>* ids,
                    std::vector<std::string_view>* pieces, float alpha,
                    const FunctionRef<float()>* uniform_sampler) const {
   if (status_ != StatusCode::kOk || normalized.empty()) return;
-  // Char-bigram pre-tokenization only pays off for BPE (bounded heap merges);
-  // Unigram Viterbi is already linear.
-  if (model_type_ != ModelType_BPE || !char_bigram_trie_.has_array()) {
+  // Char-bigram pre-tokenization bounds BPE heap merges and keeps Unigram
+  // sampling's backward DP buffer small (typically stack-allocated) while
+  // preserving the exact full-sequence distribution; deterministic Unigram
+  // Viterbi is already single-pass linear with a fixed-window ring buffer.
+  const bool use_pretokenization =
+      char_bigram_trie_.has_array() &&
+      (model_type_ == ModelType_BPE ||
+       (model_type_ != ModelType_MAXMATCH && uniform_sampler != nullptr &&
+        alpha > 0.0f));
+  if (!use_pretokenization) {
     EncodeChunk(normalized, ids, pieces, alpha, uniform_sampler);
     return;
   }
@@ -1254,18 +1310,14 @@ StatusCode Model::PretokenizeAtSafeBoundaries(
 void Model::EncodeUnigram(std::string_view normalized, std::vector<int>* ids,
                           std::vector<std::string_view>* pieces, float alpha,
                           const FunctionRef<float()>* uniform_sampler) const {
+  if (uniform_sampler != nullptr && alpha > 0.0f) {
+    SampleUnigram(normalized, ids, pieces, alpha, *uniform_sampler);
+    return;
+  }
+
   struct BackPtr {
     int id = -1;
     int starts_at = -1;
-  };
-
-  const bool has_sampler = (uniform_sampler != nullptr);
-
-  // Gumbel-max sampling: `s + alpha * Gumbel(0, 1)`; clamp avoids log(0).
-  auto add_gumbel = [alpha, uniform_sampler, has_sampler](double s) {
-    if (!has_sampler) return s;
-    const float u = std::clamp((*uniform_sampler)(), 1e-6f, 1.0f - 1e-6f);
-    return s + static_cast<double>(alpha * (-std::log(-std::log(u))));
   };
 
   const int size = normalized.size();
@@ -1295,32 +1347,20 @@ void Model::EncodeUnigram(std::string_view normalized, std::vector<int>* ids,
   StringScanner scanner(normalized);
   while (starts_at < size) {
     const double best_score = scores[static_cast<size_t>(starts_at) & mask];
-    auto relax = [&](int end_pos, int id, double score) {
-      BackPtr& dst = backptrs[end_pos];
-      double& dst_score = scores[static_cast<size_t>(end_pos) & mask];
-      const double candidate = add_gumbel(score) + best_score;
-      if (dst.starts_at == -1 || candidate > dst_score) {
-        dst_score = candidate;
-        dst.starts_at = starts_at;
-        dst.id = id;
-      }
-    };
-    bool has_single_node = false;
     const int mblen = static_cast<int>(scanner.NextLen());
-    pieces_trie_.common_prefix_lookup(
-        scanner.remaining_view().substr(0, max_piece_len_),
-        [&](int ret, size_t length) {
-          if (IsInvisible(ret)) return;
-          const double score =
-              IsUserDefined(ret) ? GetUserDefinedScore(length) : GetScore(ret);
-          relax(starts_at + static_cast<int>(length), ret, score);
-          if (!has_single_node && length == static_cast<size_t>(mblen)) {
-            has_single_node = true;
-          }
-        });
-    if (!has_single_node) {
-      relax(starts_at + mblen, unk_id_, unk_penalty_score);
-    }
+    ForEachUnigramEdge(scanner.remaining_view(), mblen, unk_penalty_score,
+                       [&](int id, int length, double score) {
+                         const int end_pos = starts_at + length;
+                         BackPtr& dst = backptrs[end_pos];
+                         double& dst_score =
+                             scores[static_cast<size_t>(end_pos) & mask];
+                         const double candidate = score + best_score;
+                         if (dst.starts_at == -1 || candidate > dst_score) {
+                           dst_score = candidate;
+                           dst.starts_at = starts_at;
+                           dst.id = id;
+                         }
+                       });
     starts_at += mblen;
     scanner.Advance(mblen);
   }
@@ -1339,6 +1379,79 @@ void Model::EncodeUnigram(std::string_view normalized, std::vector<int>* ids,
   if (pieces != nullptr) {
     std::reverse(pieces->begin() + start_pieces_index, pieces->end());
   }
+}
+
+// Draws a segmentation `S` with probability proportional to `P(S)^alpha`
+// (Kudo, 2018) using lattice-free Backward-Filtering, Forward-Sampling in
+// O(N) memory. Both passes query `pieces_trie_` forward for outgoing edges.
+// `USER_DEFINED` symbols are isolated via `EncodeAroundUserDefined` so they
+// are never split during sampling.
+void Model::SampleUnigram(std::string_view normalized, std::vector<int>* ids,
+                          std::vector<std::string_view>* pieces, float alpha,
+                          const FunctionRef<float()>& uniform_sampler) const {
+  constexpr double kNegInf = -std::numeric_limits<double>::infinity();
+  auto log_add = [](double a, double b) {
+    if (a < b) std::swap(a, b);
+    if (b == kNegInf || !std::isfinite(a) || a - b > 40.0) return a;
+    return a + std::log1p(std::exp(b - a));
+  };
+
+  const double alpha_d = static_cast<double>(alpha);
+  const double unk_penalty_score = unk_score();
+
+  EncodeAroundUserDefined(normalized, ids, pieces, [&](std::string_view span) {
+    if (span.empty()) return;
+    const int size = static_cast<int>(span.size());
+
+    // `backward[pos]` = log sum_{paths pos -> size} exp(alpha * score(path)).
+    // Non-boundary interior bytes of multi-byte UTF-8 characters stay `-inf`.
+    InlineVector<double, 128> backward(static_cast<size_t>(size) + 1, kNegInf);
+    for (StringScanner s(span); !s.empty(); s.Advance(s.NextLen())) {
+      backward[s.data() - span.data()] = 0.0;
+    }
+    backward[size] = 0.0;
+
+    // Pass 1 (Backward-Filtering): fill `backward` right-to-left.
+    for (int pos = size - 1, next_pos = size; pos >= 0; --pos) {
+      if (backward[pos] == kNegInf) continue;
+      const int mblen = next_pos - pos;
+      next_pos = pos;
+      double acc = kNegInf;
+      ForEachUnigramEdge(span.substr(pos), mblen, unk_penalty_score,
+                         [&](int /*id*/, int length, double score) {
+                           const double tail = backward[pos + length];
+                           if (tail != kNegInf) {
+                             acc = log_add(acc, alpha_d * score + tail);
+                           }
+                         });
+      backward[pos] = acc;
+    }
+
+    // Pass 2 (Forward-Sampling): draw one outgoing edge per step.
+    for (StringScanner scanner(span); !scanner.empty();) {
+      const int pos = static_cast<int>(scanner.data() - span.data());
+      const int mblen = static_cast<int>(scanner.NextLen());
+      const double z = backward[pos];
+      const float raw_u = uniform_sampler();
+      double r = (raw_u > 0.0f) ? std::min<double>(raw_u, 1.0) : 0.0;
+      int chosen_id = unk_id_;
+      int chosen_len = mblen;
+      ForEachUnigramEdge(scanner.remaining_view(), mblen, unk_penalty_score,
+                         [&](int id, int length, double score) {
+                           const double tail = backward[pos + length];
+                           if (tail == kNegInf || r < 0.0) return;
+                           const double p =
+                               std::exp(alpha_d * score + tail - z);
+                           if (p > 0.0) {
+                             chosen_id = id;
+                             chosen_len = length;
+                             r -= p;
+                           }
+                         });
+      EmitPiece<false>(chosen_id, span.substr(pos, chosen_len), ids, pieces);
+      scanner.Advance(chosen_len);
+    }
+  });
 }
 
 namespace {
@@ -1698,27 +1811,7 @@ void Model::EncodeMaxMatch(std::string_view normalized, std::vector<int>* ids,
     }
   };
 
-  if (!prefix_matcher_trie_.has_array()) {
-    encode_span(normalized);
-    return;
-  }
-
-  // Isolate user-defined symbols so normal matches cannot span across them.
-  StringScanner scanner(normalized);
-  const char* span_start = scanner.data();
-  while (!scanner.empty()) {
-    const auto [ud_id, ud_len] = prefix_matcher_trie_.longest_prefix_lookup(
-        scanner.remaining_view().substr(0, max_piece_len_));
-    if (ud_len > 0 && IsUserDefined(ud_id)) {
-      encode_span(std::string_view(span_start, scanner.data() - span_start));
-      EmitPiece(ud_id, std::string_view(scanner.data(), ud_len), ids, pieces);
-      scanner.Advance(ud_len);
-      span_start = scanner.data();
-    } else {
-      scanner.Advance(scanner.NextLen());
-    }
-  }
-  encode_span(std::string_view(span_start, scanner.data() - span_start));
+  EncodeAroundUserDefined(normalized, ids, pieces, encode_span);
 }
 
 SentencePieceLiteProcessor::SentencePieceLiteProcessor(

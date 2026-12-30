@@ -218,19 +218,22 @@ class SentencePieceLiteProcessor {
   // mode is active across all non-negative `alpha` (>= 0.0) values:
   //
   // - Unigram (--model_type=unigram):
-  //   `alpha`: Temperature noise scale controlling the magnitude of Gumbel
-  //   perturbations (`score + alpha * Gumbel()`) where each segmentation `S`
-  //   is sampled proportional to `P(S)^alpha` (Kudo, 2018,
-  //   https://arxiv.org/abs/1804.10959). While the original Kudo (2018) paper
-  //   uses Forward-Filtering and Backward-Sampling (FFBS), this lightweight
-  //   runtime adopts the simpler Gumbel-Max/Softmax trick during Viterbi
-  //   search, yielding theoretically identical stochastic behavior.
-  //   * `alpha` == 0.0: Zero noise addition (`score + 0`), returning the best
-  //     deterministic Viterbi segmentation.
-  //   * `alpha` == 1.0: Corresponds to standard Gibbs posterior sampling
-  //     without smoothing or sharpening.
-  //   * `alpha` > 0.0: Larger `alpha` yields more diverse subword variations.
-  //     Empirically recommended values are around 0.1 to 0.2 (Kudo, 2018).
+  //   `alpha`: Inverse temperature. Each segmentation `S` is sampled with
+  //   probability proportional to `P(S)^alpha` (Kudo, 2018,
+  //   https://arxiv.org/abs/1804.10959) via lattice-free Backward-Filtering,
+  //   Forward-Sampling over the full segmentation DAG in O(N) memory,
+  //   mathematically equivalent to Forward-Filtering and Backward-Sampling
+  //   (FFBS).
+  //   * `alpha` == 0.0: Returns the best deterministic Viterbi segmentation
+  //     without invoking `uniform_sampler`.
+  //   * `alpha` == 1.0: Samples from the model's unsmoothed posterior without
+  //     sharpening or flattening.
+  //   * Smaller `alpha` (> 0.0) flattens the distribution and yields more
+  //     diverse subword variations; larger `alpha` sharpens toward
+  //     deterministic Viterbi. Empirically recommended values are around 0.1
+  //     to 0.2 (Kudo, 2018).
+  //   * `USER_DEFINED` symbols are isolated via longest-prefix matching and
+  //     never split during sampling.
   //
   // - BPE (--model_type=bpe):
   //   `alpha`: The dropout probability `p` in [0.0, 1.0] of BPE merge

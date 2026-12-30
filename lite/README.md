@@ -10,7 +10,7 @@ While currently implemented as a standalone C++ library, we plan to adopt it as 
 
 ## 2. Core Design Principles & Constraints
 
-*   **Fundamental Operations for Core Functionality**: Provides essential primitives—including Unicode text normalization, raw input byte offset tracking, stochastic subword sampling (Gumbel Unigram & BPE Dropout), byte fallback, and safe boundary detection—enabling callers to construct complete tokenization workflows without heavy library dependencies.
+*   **Fundamental Operations for Core Functionality**: Provides essential primitives—including Unicode text normalization, raw input byte offset tracking, stochastic subword sampling (lattice-free Unigram Backward-Filtering Forward-Sampling & BPE Dropout), byte fallback, and safe boundary detection—enabling callers to construct complete tokenization workflows without heavy library dependencies.
 *   **Compact Footprint (~50 KB Binary Size, < 2k LOC)**: Implemented in under 2,000 lines of C++ code, compiling into a 45 KB static binary (`libsentencepiece_lite.a` stripped). It can be linked into mobile apps, iOS/Android SDKs, edge devices, and memory-constrained embedded systems.
 *   **Minimal Dependencies**: Depends only on the FlatBuffers runtime library and standard C++20 (no runtime dependency on Protobuf or Abseil).
 *   **Zero-Copy Startup**: Maps the FlatBuffers model binary directly into virtual memory (`mmap`). Vocabulary strings, feature scores, and offline Double-Array Trie (`Darts::DoubleArray`) structures are read in-place without heap allocations.
