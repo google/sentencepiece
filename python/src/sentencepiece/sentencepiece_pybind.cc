@@ -1671,8 +1671,15 @@ PYBIND11_MODULE(_sentencepiece, m, py::mod_gil_not_used()) {
                 allow_inconsistent_pretokenization;
             std::unique_ptr<PySentenceIterator> py_iter;
             if (!sentence_iterator.is_none()) {
+              // Iterating over a single text would yield its characters.
+              if (py::isinstance<py::str>(sentence_iterator) ||
+                  py::isinstance<py::bytes>(sentence_iterator)) {
+                throw py::type_error(
+                    "sentence_iterator must be an iterable of str or bytes, "
+                    "not a single str or bytes.");
+              }
               py_iter = std::make_unique<PySentenceIterator>(
-                  sentence_iterator.cast<py::iterator>());
+                  py::iter(sentence_iterator));
               components.sentence_iterator = py_iter.get();
             }
             absl::Mutex pretokenizer_mu;
