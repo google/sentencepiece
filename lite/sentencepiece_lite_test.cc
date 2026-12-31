@@ -3064,6 +3064,43 @@ TEST(SentencePieceLiteTest,
                                            ".", ".", "."}));
 }
 
+TEST(SentencePieceLiteTest, PretokenizeAtSafeBoundariesMultibyteBigrams) {
+  ::sentencepiece::ModelProto model_proto;
+  auto* trainer_spec = model_proto.mutable_trainer_spec();
+  trainer_spec->set_model_type(::sentencepiece::TrainerSpec::BPE);
+  trainer_spec->set_unk_id(0);
+  auto* unk = model_proto.add_pieces();
+  unk->set_piece("<unk>");
+  unk->set_type(::sentencepiece::ModelProto::SentencePiece::UNKNOWN);
+  for (const std::string_view piece : {"日本語", "éa"}) {
+    model_proto.add_pieces()->set_piece(piece);
+  }
+
+  auto status_or = ToFlatbuffer(model_proto);
+  ASSERT_TRUE(status_or.ok()) << status_or.status();
+  SentencePieceLiteProcessor processor(*status_or);
+  ASSERT_EQ(processor.status(), StatusCode::kOk);
+
+  const std::vector<std::vector<std::string_view>> cases = {
+      {"日本語"},
+      {"日", "日本", "本語"},
+      {"日本語", "語", "日本", "a"},
+      {"é", "è", "éa", "é"},
+      // Truncated UTF-8.
+      {"日本", "\xE8\xAA"},
+      {"\xC3"},
+  };
+  for (const auto& expected : cases) {
+    std::string input;
+    for (const std::string_view chunk : expected) input += chunk;
+    SCOPED_TRACE(input);
+    std::vector<std::string_view> chunks;
+    ASSERT_EQ(processor.PretokenizeAtSafeBoundaries(input, &chunks),
+              StatusCode::kOk);
+    EXPECT_EQ(chunks, expected);
+  }
+}
+
 ::sentencepiece::ModelProto BuildMaxMatchProto(
     const std::vector<std::pair<
         std::string_view, ::sentencepiece::ModelProto::SentencePiece::Type>>&

@@ -1002,7 +1002,7 @@ class Model {
   // If byte fallback is not enabled or not found in the vocabulary,
   // `byte_fallback_start_id_` is set to -1.
   int byte_to_id_[256];
-  uint32_t root_ascii_table_[256];  // char_bigram_trie_ root transitions.
+  uint32_t root_byte_table_[256];  // char_bigram_trie_ root transitions.
   int byte_fallback_start_id_ = -1;
   size_t linear_merge_max_symbols_ = kLinearMergeMaxSymbols;
   uint64_t instance_id_ = 0;
@@ -1075,7 +1075,7 @@ StatusCode Model::Initialize(std::string_view model_buffer) {
   const auto bigram_view = char_bigram_trie_.view();
   for (int i = 0; i < 256; ++i) {
     const char c = static_cast<char>(i);
-    root_ascii_table_[i] =
+    root_byte_table_[i] =
         has_bigrams ? bigram_view.transition(0U, std::string_view(&c, 1))
                     : DoubleArray::View::kInvalidNodePos;
   }
@@ -1245,10 +1245,9 @@ StatusCode Model::PretokenizeAtSafeBoundaries(
   auto trie = char_bigram_trie_.view();
 
   auto get_root_node_pos = [this, &trie](std::string_view piece) -> uint32_t {
-    if (piece.size() == 1) {
-      return root_ascii_table_[static_cast<unsigned char>(piece[0])];
-    }
-    return trie.transition(0U, piece);
+    return trie.transition(
+        root_byte_table_[static_cast<unsigned char>(piece[0])],
+        piece.substr(1));
   };
 
   StringScanner scanner(normalized);
@@ -1283,7 +1282,7 @@ StatusCode Model::PretokenizeAtSafeBoundaries(
         prev_is_ascii_alpha = true;
         scanner.Advance(count);
         prev_node_pos =
-            root_ascii_table_[static_cast<unsigned char>(scanner.data()[-1])];
+            root_byte_table_[static_cast<unsigned char>(scanner.data()[-1])];
         continue;
       }
     }
@@ -1291,19 +1290,13 @@ StatusCode Model::PretokenizeAtSafeBoundaries(
     const char* curr_pos = scanner.data();
     std::string_view curr_char = scanner.ConsumeNext();
 
-    int next_node_pos = -1;
-    if (prev_node_pos != DoubleArray::View::kInvalidNodePos) {
-      uint32_t curr_node = trie.transition(prev_node_pos, curr_char);
-      next_node_pos = trie.leaf_value(curr_node);
-    }
-
-    if (next_node_pos >= 0) {
-      prev_node_pos = static_cast<uint32_t>(next_node_pos);
-    } else {
+    // Avoid a loop-carried dependency on the bigram leaf link.
+    const uint32_t curr_node_pos = get_root_node_pos(curr_char);
+    if (trie.leaf_value(trie.transition(prev_node_pos, curr_char)) < 0) {
       receiver(std::string_view(chunk_start, curr_pos - chunk_start));
       chunk_start = curr_pos;
-      prev_node_pos = get_root_node_pos(curr_char);
     }
+    prev_node_pos = curr_node_pos;
     prev_is_ascii_alpha = false;
   }
 
