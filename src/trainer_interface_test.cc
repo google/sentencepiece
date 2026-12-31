@@ -598,6 +598,26 @@ TEST(TrainerInterfaceTest, CharactersTest) {
     };
     EXPECT_EQ(run_with_threads(1), run_with_threads(8));
   }
+  {
+    const std::string tsv_input_file =
+        filesystem::JoinPath(::testing::TempDir(), "input.tsv");
+    {
+      auto output = filesystem::NewWritableFile(tsv_input_file);
+      output->WriteLine("a\t100000000");
+      output->WriteLine("b\t1");
+    }
+    TrainerSpec tsv_spec;
+    tsv_spec.add_input(tsv_input_file);
+    tsv_spec.set_input_format("tsv");
+    tsv_spec.set_model_prefix("model");
+    tsv_spec.set_character_coverage(1.0);
+    TrainerInterface trainer(tsv_spec, normalizer_spec, denormalizer_spec);
+    ABSL_EXPECT_OK(trainer.LoadSentences());
+    // --character_coverage=1.0 keeps "b", however rare it is.
+    EXPECT_EQ(trainer.required_chars_, E({{ToChar32(WS), 100000001},
+                                          {ToChar32("a"), 100000000},
+                                          {ToChar32("b"), 1}}));
+  }
 }
 
 TEST(TrainerInterfaceTest, TsvFrequencyOverflowTest) {

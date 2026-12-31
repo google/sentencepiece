@@ -597,7 +597,10 @@ END:
     // frequent characters.
     for (const auto& w : Sorted(chars_count)) {
       const float coverage = 1.0 * accumulated_chars_count / all_chars_count;
+      // `coverage` rounds to 1.0 when the remaining characters are very rare,
+      // but --character_coverage=1.0 has to keep them.
       if (!trainer_spec_.use_all_vocab() &&
+          trainer_spec_.character_coverage() < 1.0 &&
           coverage >= trainer_spec_.character_coverage()) {
         LOG(INFO) << "Done: " << 100.0 * coverage
                   << "% characters are covered.";
