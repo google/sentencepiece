@@ -993,7 +993,7 @@ class Model {
   // If byte fallback is not enabled or not found in the vocabulary,
   // `byte_fallback_start_id_` is set to -1.
   int byte_to_id_[256];
-  uint32_t root_ascii_table_[256];  // char_bigram_trie_ root transitions.
+  uint32_t root_byte_table_[256];  // char_bigram_trie_ root transitions.
   int byte_fallback_start_id_ = -1;
   size_t linear_merge_max_symbols_ = kLinearMergeMaxSymbols;
   uint64_t instance_id_ = 0;
@@ -1066,7 +1066,7 @@ StatusCode Model::Initialize(std::string_view model_buffer) {
   const auto bigram_view = char_bigram_trie_.view();
   for (int i = 0; i < 256; ++i) {
     const char c = static_cast<char>(i);
-    root_ascii_table_[i] =
+    root_byte_table_[i] =
         has_bigrams ? bigram_view.transition(0U, std::string_view(&c, 1))
                     : DoubleArray::View::kInvalidNodePos;
   }
@@ -1243,7 +1243,7 @@ StatusCode Model::PretokenizeAtSafeBoundaries(
 
   auto get_root_node_pos = [this, &trie](std::string_view piece) -> uint32_t {
     return trie.transition(
-        root_ascii_table_[static_cast<unsigned char>(piece[0])],
+        root_byte_table_[static_cast<unsigned char>(piece[0])],
         piece.substr(1));
   };
 
@@ -1279,7 +1279,7 @@ StatusCode Model::PretokenizeAtSafeBoundaries(
         prev_is_ascii_alpha = true;
         scanner.Advance(count);
         prev_node_pos =
-            root_ascii_table_[static_cast<unsigned char>(scanner.data()[-1])];
+            root_byte_table_[static_cast<unsigned char>(scanner.data()[-1])];
         continue;
       }
     }
