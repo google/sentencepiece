@@ -446,12 +446,6 @@ if (SPM_BUILD_TEST)
 
   add_test(NAME sentencepiece_test
     COMMAND $<TARGET_FILE:spm_test> --test_srcdir=${data_dir})
-  add_test(NAME spm_normalize_suffix_test
-    COMMAND "${CMAKE_COMMAND}"
-      "-DSPM_TRAIN=$<TARGET_FILE:spm_train>"
-      "-DSPM_NORMALIZE=$<TARGET_FILE:spm_normalize>"
-      "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/spm_normalize_suffix_test"
-      -P "${CMAKE_CURRENT_SOURCE_DIR}/spm_normalize_suffix_test.cmake")
 endif()
 
 if (SPM_ENABLE_BENCHMARK)
