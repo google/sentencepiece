@@ -44,6 +44,7 @@ using sentencepiece::ModelProto;
 using sentencepiece::NormalizerSpec;
 using sentencepiece::SentencePieceProcessor;
 using sentencepiece::SentencePieceTrainer;
+using sentencepiece::TrainerSpec;
 using sentencepiece::normalizer::Builder;
 using sentencepiece::normalizer::Normalizer;
 
@@ -60,11 +61,13 @@ int main(int argc, char* argv[]) {
   }
 
   NormalizerSpec spec;
+  TrainerSpec trainer_spec;
 
   if (!absl::GetFlag(FLAGS_model).empty()) {
     SentencePieceProcessor sp;
     QCHECK_OK(sp.Load(absl::GetFlag(FLAGS_model)));
     spec = sp.model_proto().normalizer_spec();
+    trainer_spec = sp.model_proto().trainer_spec();
   } else if (!absl::GetFlag(FLAGS_normalization_rule_tsv).empty()) {
     spec.set_normalization_rule_tsv(
         absl::GetFlag(FLAGS_normalization_rule_tsv));
@@ -91,7 +94,7 @@ int main(int argc, char* argv[]) {
         Builder::DecompileCharsMap(spec.precompiled_charsmap(), &chars_map));
     QCHECK_OK(Builder::SaveCharsMap(absl::GetFlag(FLAGS_output), chars_map));
   } else {
-    const Normalizer normalizer(spec);
+    const Normalizer normalizer(spec, trainer_spec);
     auto output =
         sentencepiece::filesystem::NewWritableFile(absl::GetFlag(FLAGS_output));
     QCHECK_OK(output->status());
