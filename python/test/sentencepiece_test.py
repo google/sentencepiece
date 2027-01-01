@@ -639,6 +639,46 @@ class TestSentencepieceProcessor(unittest.TestCase):
       self.assertEqual(sp.encode('<s> </s>', out_type=str),
                          ['▁', '<s>', '▁', '</s>'])
 
+  def test_train_kwargs_none(self):
+    # None is the same as leaving the option out.
+    def train(**kwargs):
+      model = io.BytesIO()
+      spm.SentencePieceTrainer.train(
+          input=os.path.join(data_dir, 'botchan.txt'),
+          model_writer=model,
+          vocab_size=1000,
+          **kwargs,
+      )
+      sp = spm.SentencePieceProcessor(model_proto=model.getvalue())
+      return [sp.id_to_piece(i) for i in range(sp.get_piece_size())]
+
+    self.assertEqual(
+        train(),
+        train(user_defined_symbols=None, control_symbols=None),
+    )
+
+  def test_train_kwargs_unsupported_collections(self):
+    symbols = ['<a>', '<b>']
+    for value in (
+        set(symbols),
+        frozenset(symbols),
+        dict.fromkeys(symbols),
+        dict.fromkeys(symbols).keys(),
+        iter(symbols),
+        b'<a>,<b>',
+    ):
+      name = type(value).__name__
+      with self.subTest(type=name):
+        with self.assertRaisesRegex(
+            TypeError, f'user_defined_symbols cannot be a {name}'
+        ):
+          spm.SentencePieceTrainer.train(
+              input=os.path.join(data_dir, 'botchan.txt'),
+              model_writer=io.BytesIO(),
+              vocab_size=1000,
+              user_defined_symbols=value,
+          )
+
   def test_train_arg_string_with_kwargs(self):
     with self.assertRaisesRegex(ValueError, 'vocab_size, model_writer'):
       spm.SentencePieceTrainer.train(

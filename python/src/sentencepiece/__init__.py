@@ -2,6 +2,7 @@ import os
 import csv
 import io
 import importlib.resources
+from collections.abc import Iterable
 from . import _sentencepiece
 
 def _is_sequence(x):
@@ -762,14 +763,17 @@ class SentencePieceTrainer:
                     + ', '.join(kwargs))
             return _sentencepiece.SentencePieceTrainer._TrainFromString(arg)
 
-        def _encode(value):
+        def _encode(key, value):
             if isinstance(value, (list, tuple)):
                 f = io.StringIO()
                 writer = csv.writer(f, lineterminator='')
                 writer.writerow([str(v) for v in value])
                 return f.getvalue()
-            else:
-                return str(value)
+            if isinstance(value, Iterable) and not isinstance(value, str):
+                raise TypeError(
+                    f'{key} cannot be a {type(value).__name__}, '
+                    'use a str, list or tuple')
+            return str(value)
 
         sentence_iterator = None
         pretokenizer = None
@@ -788,8 +792,8 @@ class SentencePieceTrainer:
                 model_writer = value
             elif key in ['normalizer']:
                 normalizer = value
-            else:
-                new_kwargs[key] = _encode(value)
+            elif value is not None:
+                new_kwargs[key] = _encode(key, value)
 
         if normalizer is not None:
             new_kwargs['_serialized_normalizer_spec'] = normalizer.serialized_normalizer_spec()
