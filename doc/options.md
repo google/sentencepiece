@@ -83,7 +83,7 @@ These options control how SentencePiece processes and samples the training corpu
 These options tune the core vocabulary learning process (primarily for Unigram and BPE).
 
 *   **`seed_sentencepiece_size`** (int32, default: `1000000`)
-    *   *(Unigram only)* Initial size of the candidate vocabulary before EM optimization starts. SentencePiece extracts this many frequent substrings as seeds, then iteratively prunes them.
+    *   *(Unigram only)* Initial size of the candidate vocabulary before EM optimization starts. SentencePiece extracts this many frequent substrings as seeds, then iteratively prunes them. If set to `0`, dynamically scales to `max(100000, 8 * vocab_size)`.
 *   **`seed_sentencepieces_file`** (string, default: `""`)
     *   *(Unigram only)* Path to a file containing pre-defined subwords (one per line, format: `piece \t frequency`) to seed the vocabulary, instead of extracting them from the corpus.
 *   **`shrinking_factor`** (double, default: `0.75`)

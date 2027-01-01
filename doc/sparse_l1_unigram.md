@@ -1,6 +1,6 @@
 # Sparse L1 Unigram (`--use_sparse_pruning`): Vocabulary Selection via Continuous L1 Regularization
 
-SentencePiece 0.2.3 adds **Sparse Pruning (`--use_sparse_pruning=true`)** as an optional vocabulary selection algorithm for the Unigram model (`default = false`; in 0.3.0, this flag is planned to be removed and Sparse Pruning will become the only behavior). Unlike the discrete heuristic pruning of the current default Unigram training (**Discrete Pruning**), Sparse Pruning uses a continuous **L1-regularized EM (Expectation-Maximization)** procedure. This mode is required when [Auto-character Coverage](auto_character_coverage.md) is used with the Unigram model.
+SentencePiece 0.2.3 adds **Sparse Pruning (`--use_sparse_pruning=true`)** as an optional experimental vocabulary selection algorithm for the Unigram model (`default = false`). Unlike the discrete heuristic pruning of the current default Unigram training (**Discrete Pruning**), Sparse Pruning uses a continuous **L1-regularized EM (Expectation-Maximization)** procedure. This mode is required when [Auto-character Coverage](auto_character_coverage.md) is used with the Unigram model.
 
 ---
 
@@ -260,7 +260,7 @@ spm_train \
 
 | Flag | Default | Description |
 |---|---|---|
-| `--use_sparse_pruning` | `false` | Perform Unigram vocabulary selection with L1-regularized EM (Sparse Pruning). Currently an experimental `spm_train` CLI-only flag; in 0.3.0 this flag will be removed and Sparse Pruning will become the only behavior. |
+| `--use_sparse_pruning` | `false` | Perform Unigram vocabulary selection with L1-regularized EM (Sparse Pruning). Currently an experimental `spm_train` CLI-only flag. |
 | `--post_l1_debias` | `true` | After the vocabulary is fixed, re-estimate with $\lambda = 0$ to remove the L1 shrinkage bias. Currently a `spm_train` CLI-only flag. |
 
 The training log reports, for each epoch, `active` (number of active subwords), `lambda`, `obj` (per-sentence negative log-likelihood), `|w|` (Viterbi 1-best token count across the corpus), and `bytes/tok` (corpus bytes divided by `|w|`).

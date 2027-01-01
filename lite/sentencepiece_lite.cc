@@ -2008,7 +2008,6 @@ StatusCode SentencePieceLiteProcessor::Decode(
       if (pieces != nullptr) pieces->clear();
       return StatusCode::kOutOfRange;
     }
-
     const int8_t type = types[uid];
     if (type != PieceType_NORMAL) {
       if (type == PieceType_BYTE) {
@@ -2028,7 +2027,9 @@ StatusCode SentencePieceLiteProcessor::Decode(
         const size_t begin_pos = output->size();
         output->append(model.unk_surface());
         set_offset(i, begin_pos, output->size());
-        strip_bos_ws = false;
+        if (!output->empty()) {
+          strip_bos_ws = false;
+        }
         continue;
       }
     }

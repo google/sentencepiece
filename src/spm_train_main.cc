@@ -174,7 +174,6 @@ int main(int argc, char* argv[]) {
 
   sentencepiece::TrainerSpec trainer_spec;
   sentencepiece::NormalizerSpec normalizer_spec;
-  NormalizerSpec denormalizer_spec;
 
   QCHECK(!absl::GetFlag(FLAGS_input).empty());
   QCHECK(!absl::GetFlag(FLAGS_model_prefix).empty());
@@ -268,20 +267,15 @@ int main(int argc, char* argv[]) {
   SetNormalizerSpecFromFlag(normalization_rule_tsv);
   SetNormalizerSpecFromFlag(add_dummy_prefix);
   SetNormalizerSpecFromFlag(remove_extra_whitespaces);
-
   if (!absl::GetFlag(FLAGS_denormalization_rule_tsv).empty()) {
-    denormalizer_spec.set_normalization_rule_tsv(
-        absl::GetFlag(FLAGS_denormalization_rule_tsv));
-    denormalizer_spec.set_add_dummy_prefix(false);
-    denormalizer_spec.set_remove_extra_whitespaces(false);
-    denormalizer_spec.set_escape_whitespaces(false);
+    LOG(WARNING) << "--denormalization_rule_tsv is deprecated and ignored.";
   }
 
   QCHECK_OK(sentencepiece::SentencePieceTrainer::PopulateModelTypeFromString(
       absl::GetFlag(FLAGS_model_type), &trainer_spec));
 
-  QCHECK_OK(sentencepiece::SentencePieceTrainer::Train(
-      trainer_spec, normalizer_spec, denormalizer_spec));
+  QCHECK_OK(sentencepiece::SentencePieceTrainer::Train(trainer_spec,
+                                                       normalizer_spec));
 
   return 0;
 }

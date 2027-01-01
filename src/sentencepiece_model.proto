@@ -297,7 +297,7 @@ message ModelProto {
   optional NormalizerSpec normalizer_spec = 3;
 
   // Spec for text de-normalization.
-  optional NormalizerSpec denormalizer_spec = 5;
+  optional NormalizerSpec denormalizer_spec = 5 [deprecated = true];
 
   reserved 4;  // Deprecated self_test_data.
 

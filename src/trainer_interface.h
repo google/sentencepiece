@@ -74,8 +74,7 @@ class TrainerInterface {
   static const char kUNKStr[];
   static const char kPretokenizationBoundaryStr[];
 
-  TrainerInterface(TrainerSpec trainer_spec, NormalizerSpec normalizer_spec,
-                   NormalizerSpec denormalizer_spec);
+  TrainerInterface(TrainerSpec trainer_spec, NormalizerSpec normalizer_spec);
 
   virtual ~TrainerInterface();
 
@@ -133,9 +132,6 @@ class TrainerInterface {
 
   // Normalizer spec
   NormalizerSpec normalizer_spec_;
-
-  // Denormalizer spec
-  NormalizerSpec denormalizer_spec_;
 
   // Reserved control pieces. e.g., <unk>, <s>, </s>.
   // key is vocab id.
