@@ -791,7 +791,7 @@ class SentencePieceTrainer:
             else:
                 new_kwargs[key] = _encode(value)
 
-        if normalizer:
+        if normalizer is not None:
             new_kwargs['_serialized_normalizer_spec'] = normalizer.serialized_normalizer_spec()
 
         res = _sentencepiece.SentencePieceTrainer._TrainFromMap(
@@ -801,9 +801,8 @@ class SentencePieceTrainer:
             allow_inconsistent_pretokenization=allow_inconsistent_pretokenization,
             return_model_proto=(model_writer is not None)
         )
-        if model_writer and res is not None:
+        if model_writer is not None and res is not None:
             model_writer.write(res)
-            return None
         return None
 
     @staticmethod

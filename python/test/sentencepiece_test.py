@@ -2320,6 +2320,38 @@ os.write(2, b'restored')
     with self.assertRaises(ValueError):
       spm.convert_to_flatbuffer(serialized_model_proto=b'corrupted_proto')
 
+  def test_train_falsey_model_writer(self):
+    class ByteSink:
+      def __init__(self):
+        self.data = bytearray()
+
+      def __len__(self):
+        return len(self.data)
+
+      def write(self, data):
+        self.data.extend(data)
+        return len(data)
+
+    class FalseyBytesIO(io.BytesIO):
+      def __bool__(self):
+        return False
+
+    sentences = ['hello world', 'hello friend', 'goodbye friend'] * 10
+    for sink in (ByteSink(), FalseyBytesIO()):
+      spm.SentencePieceTrainer.train(
+          sentence_iterator=iter(sentences),
+          model_writer=sink,
+          vocab_size=20,
+          hard_vocab_limit=False,
+          num_threads=1,
+      )
+      model_bytes = (
+          sink.getvalue() if isinstance(sink, io.BytesIO) else bytes(sink.data)
+      )
+      self.assertGreater(len(model_bytes), 0)
+      sp = spm.SentencePieceProcessor(model_proto=model_bytes)
+      self.assertGreater(sp.vocab_size(), 0)
+
 
 def suite():
   suite = unittest.TestSuite()
