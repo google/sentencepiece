@@ -76,7 +76,7 @@ NormalizerSpec MakeDefaultNormalizerSpec() {
 
 TEST(SentencepieceProcessorTest, StatusTest) {
   SentencePieceProcessor sp;
-  EXPECT_FALSE(sp.status().ok());
+  EXPECT_EQ(absl::StatusCode::kFailedPrecondition, sp.status().code());
 }
 
 TEST(SentencepieceProcessorTest, EncodeTest) {
@@ -763,27 +763,32 @@ TEST(SentencepieceProcessorTest, SampleEncodeTest) {
   EXPECT_EQ(ids1, ids2);
 }
 
-TEST(SentencepieceProcessorTest, DecodeTest) {
-  auto MakeDecodeProto = [&]() {
-    ModelProto model_proto;
-    *model_proto.mutable_normalizer_spec() = MakeDefaultNormalizerSpec();
-    auto add_piece = [&](absl::string_view piece,
-                         ModelProto::SentencePiece::Type type =
-                             ModelProto::SentencePiece::NORMAL) {
-      auto* sp = model_proto.add_pieces();
-      sp->set_piece(std::string(piece));
-      sp->set_type(type);
-    };
-    add_piece("<unk>", ModelProto::SentencePiece::UNKNOWN);
-    add_piece("<s>", ModelProto::SentencePiece::CONTROL);
-    add_piece("</s>", ModelProto::SentencePiece::CONTROL);
-    add_piece(WS "ABC");
-    add_piece(WS "DE");
-    add_piece("F");
-    add_piece("G" WS "H");
-    return model_proto;
-  };
+namespace {
 
+ModelProto MakeDecodeProto(bool include_space_piece = false) {
+  ModelProto model_proto;
+  *model_proto.mutable_normalizer_spec() = MakeDefaultNormalizerSpec();
+  auto add_piece = [&](absl::string_view piece,
+                       ModelProto::SentencePiece::Type type =
+                           ModelProto::SentencePiece::NORMAL) {
+    auto* sp = model_proto.add_pieces();
+    sp->set_piece(std::string(piece));
+    sp->set_type(type);
+  };
+  add_piece("<unk>", ModelProto::SentencePiece::UNKNOWN);
+  add_piece("<s>", ModelProto::SentencePiece::CONTROL);
+  add_piece("</s>", ModelProto::SentencePiece::CONTROL);
+  add_piece(WS "ABC");
+  add_piece(WS "DE");
+  add_piece("F");
+  add_piece("G" WS "H");
+  if (include_space_piece) add_piece(WS);
+  return model_proto;
+}
+
+}  // namespace
+
+TEST(SentencepieceProcessorTest, DecodeTest) {
   const std::vector<absl::string_view> input = {
       "<s>", WS "ABC", "<unk>", WS "DE", "F", "G" WS "H", "I", "</s>"};
 
@@ -869,34 +874,13 @@ TEST(SentencepieceProcessorTest, DecodeTest) {
 }
 
 TEST(SentencepieceProcessorTest, DummyPrefixDecodeTest) {
-  auto MakeDecodeProto = [&]() {
-    ModelProto model_proto;
-    *model_proto.mutable_normalizer_spec() = MakeDefaultNormalizerSpec();
-    auto add_piece = [&](absl::string_view piece,
-                         ModelProto::SentencePiece::Type type =
-                             ModelProto::SentencePiece::NORMAL) {
-      auto* sp = model_proto.add_pieces();
-      sp->set_piece(std::string(piece));
-      sp->set_type(type);
-    };
-    add_piece("<unk>", ModelProto::SentencePiece::UNKNOWN);
-    add_piece("<s>", ModelProto::SentencePiece::CONTROL);
-    add_piece("</s>", ModelProto::SentencePiece::CONTROL);
-    add_piece(WS "ABC");
-    add_piece(WS "DE");
-    add_piece("F");
-    add_piece("G" WS "H");
-    add_piece(WS);
-    return model_proto;
-  };
-
   // start the sequence with a whitespace token
   const std::vector<absl::string_view> input = {
       "<s>", WS, WS "ABC", "<unk>", WS "DE", "F", "G" WS "H", "I", "</s>"};
 
   {
     SentencePieceProcessor sp;
-    ModelProto proto = MakeDecodeProto();
+    ModelProto proto = MakeDecodeProto(/*include_space_piece=*/true);
     proto.mutable_trainer_spec()->set_unk_surface("");
     proto.mutable_normalizer_spec()->set_add_dummy_prefix(true);
     proto.mutable_normalizer_spec()->set_remove_extra_whitespaces(false);
@@ -910,7 +894,7 @@ TEST(SentencepieceProcessorTest, DummyPrefixDecodeTest) {
 
   {
     SentencePieceProcessor sp;
-    ModelProto proto = MakeDecodeProto();
+    ModelProto proto = MakeDecodeProto(/*include_space_piece=*/true);
     proto.mutable_trainer_spec()->set_unk_surface("");
     proto.mutable_normalizer_spec()->set_add_dummy_prefix(true);
     proto.mutable_normalizer_spec()->set_remove_extra_whitespaces(true);
@@ -1834,11 +1818,7 @@ TEST(SentencePieceProcessorTest, DecodeIdsMatchesDecodePiecesTest) {
       {"<0xFF>", WS "DE", "<0xE3>", "<0x81>", "<unk>", "G" WS "H"},
   };
 
-  // TODO(taku): Add `true` (an explicitly empty unk_surface) once the
-  // Protobuf-to-FlatBuffer conversion preserves it. Decode(ids) currently
-  // emits the default unk_surface for such a model while Decode(pieces) emits
-  // nothing.
-  for (const bool empty_unk_surface : {false}) {
+  for (const bool empty_unk_surface : {false, true}) {
     SentencePieceProcessor sp;
     ABSL_ASSERT_OK(sp.Load(make_proto(empty_unk_surface)));
     for (const char* options :
@@ -2401,6 +2381,56 @@ TEST(SentencePieceProcessorTest, ReverseExtraOptionsEmptyAndSmallInputs) {
     ASSERT_TRUE(sp.Decode(std::vector<int>{4, 5, 6}, &text).ok());
     ASSERT_TRUE(sp.Decode(std::vector<int>{4, 5, 6}, &spt).ok());
     EXPECT_EQ(text, spt.text());
+  }
+}
+
+TEST(SentencePieceProcessorTest, LoadNullptrAndCustomUnkPieceEdgeCases) {
+  ModelProto proto = MakeRuntimeBaseProto(TrainerSpec::UNIGRAM);
+  proto.mutable_pieces(0)->set_piece("[UNK]");
+  proto.mutable_trainer_spec()->set_unk_piece("[UNK]");
+  AddRuntimePiece(&proto, "<UD>", 0.0f,
+                  ModelProto::SentencePiece::USER_DEFINED);
+
+  SentencePieceProcessor sp;
+  EXPECT_EQ("<unk>", sp.IdToPiece(0));
+  ABSL_ASSERT_OK(sp.Load(proto));
+  EXPECT_EQ("[UNK]", sp.IdToPiece(-1));
+  EXPECT_EQ("[UNK]", sp.IdToPiece(999));
+
+  // Unigram model with zero NORMAL pieces and a USER_DEFINED piece must keep
+  // unk_score finite (not +FLT_MAX) so <UD> is preserved.
+  std::vector<int> ids;
+  ABSL_ASSERT_OK(sp.Encode("a<UD>b", &ids));
+  EXPECT_EQ(ids, (std::vector<int>{0, 3, 0}));
+
+  // Loading nullptr must reset the previously loaded state.
+  EXPECT_FALSE(sp.Load(std::unique_ptr<ModelProto>(nullptr)).ok());
+  EXPECT_FALSE(sp.status().ok());
+  EXPECT_EQ(-1, sp.unk_id());
+  EXPECT_EQ("<unk>", sp.IdToPiece(0));
+}
+
+TEST(SentencePieceProcessorTest, SampleEncodeAlphaZeroAndNBestSizeIgnored) {
+  ModelProto proto = MakeRuntimeBaseProto(TrainerSpec::UNIGRAM);
+  AddRuntimePiece(&proto, "ab", -0.5f);
+  AddRuntimePiece(&proto, "a", -1.0f);
+  AddRuntimePiece(&proto, "b", -1.0f);
+
+  SentencePieceProcessor sp;
+  ABSL_ASSERT_OK(sp.Load(proto));
+
+  std::vector<int> expected_ids;
+  std::vector<std::string> expected_pieces;
+  ABSL_ASSERT_OK(sp.Encode("ab", &expected_ids));
+  ABSL_ASSERT_OK(sp.Encode("ab", &expected_pieces));
+
+  for (int nbest_size : {-1, 0, 1, 1024}) {
+    std::vector<int> ids;
+    std::vector<std::string> pieces;
+    ABSL_ASSERT_OK(sp.SampleEncode("ab", nbest_size, 0.0f, &ids));
+    ABSL_ASSERT_OK(sp.SampleEncode("ab", nbest_size, 0.0f, &pieces));
+    EXPECT_EQ(expected_ids, ids);
+    EXPECT_EQ(expected_pieces, pieces);
   }
 }
 

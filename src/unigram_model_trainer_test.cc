@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -468,6 +469,47 @@ TEST(UnigramTrainerTest, SparsePruningEndToEndTest) {
   std::vector<std::string> tok;
   ASSERT_TRUE(sp.Encode("吾輩は猫である。", &tok).ok());
   EXPECT_FALSE(tok.empty());
+}
+
+TEST(UnigramTrainerTest, LatticeAndTrainerModelEdgeCasesTest) {
+  Lattice lattice;
+  EXPECT_EQ(0, lattice.size());
+  std::vector<float> expected;
+  EXPECT_FLOAT_EQ(0.0f, lattice.PopulateMarginal(1.0f, &expected));
+
+  // Viterbi(excluded) finds alternative path or returns empty if none exists,
+  // and Insert() rejects pos + length signed overflow.
+  TrainerModel model;
+  ASSERT_TRUE(
+      model.SetSentencePieces({{"a", -1.0f}, {"b", -1.0f}, {"ab", -0.5f}})
+          .ok());
+  lattice.SetSentence("ab");
+  EXPECT_EQ(nullptr, lattice.Insert(1, std::numeric_limits<int>::max()));
+  model.PopulateNodes(&lattice);
+  Lattice::Node* ab_node = nullptr;
+  for (Lattice::Node* n : lattice.begin_nodes(0)) {
+    if (n->id == 2 && n->length == 2) ab_node = n;
+  }
+  ASSERT_NE(nullptr, ab_node);
+  const auto alt = lattice.Viterbi(ab_node);
+  ASSERT_EQ(2, alt.first.size());
+  EXPECT_EQ(0, alt.first[0]->id);
+  EXPECT_EQ(1, alt.first[1]->id);
+
+  // Single-character sentence has no alternative when its sole node is
+  // excluded.
+  lattice.SetSentence("a");
+  model.PopulateNodes(&lattice);
+  ASSERT_EQ(1u, lattice.begin_nodes(0).size());
+  EXPECT_TRUE(lattice.Viterbi(lattice.begin_nodes(0)[0]).first.empty());
+
+  // SetSentencePieces with NaN must fail without poisoning subsequent loads.
+  EXPECT_FALSE(
+      model.SetSentencePieces({{"a", std::numeric_limits<float>::quiet_NaN()}})
+          .ok());
+  EXPECT_EQ(3, model.GetPieceSize());
+  EXPECT_TRUE(model.SetSentencePieces({{"x", -1.0f}}).ok());
+  EXPECT_EQ(1, model.GetPieceSize());
 }
 
 }  // namespace

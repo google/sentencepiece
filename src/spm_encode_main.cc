@@ -128,7 +128,19 @@ int main(int argc, char* argv[]) {
     LOG(WARNING) << "--output_format=nbest_piece is deprecated; use "
                     "sample_piece instead.";
     process = [&](absl::string_view line) {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#elif defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
       QCHECK_OK(sp.NBestEncode(line, nbest_size, &nbest_sps));
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#elif defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
       for (const auto& result : nbest_sps) {
         output->WriteLine(absl::StrJoin(result, " "));
       }
@@ -137,7 +149,19 @@ int main(int argc, char* argv[]) {
     LOG(WARNING)
         << "--output_format=nbest_id is deprecated; use sample_id instead.";
     process = [&](absl::string_view line) {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#elif defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
       QCHECK_OK(sp.NBestEncode(line, nbest_size, &nbest_ids));
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#elif defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
       for (const auto& result : nbest_ids) {
         output->WriteLine(absl::StrJoin(result, " "));
       }

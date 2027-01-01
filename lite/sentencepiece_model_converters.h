@@ -18,6 +18,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -164,16 +165,21 @@ inline void SwapPrecompiledCharsmapEndian(ByteContainer* charsmap,
   if (charsmap == nullptr || charsmap->size() < sizeof(uint32_t)) {
     return;
   }
-  auto* words = reinterpret_cast<uint32_t*>(charsmap->data());
+  auto* raw = reinterpret_cast<char*>(charsmap->data());
+  uint32_t first_word = 0;
+  std::memcpy(&first_word, raw, sizeof(uint32_t));
   const bool need_swap_size =
       (std::endian::native == std::endian::big) == from_little_endian;
   const uint32_t trie_blob_size =
-      need_swap_size ? absl::byteswap(words[0]) : words[0];
+      need_swap_size ? absl::byteswap(first_word) : first_word;
   if (trie_blob_size <= charsmap->size() - sizeof(uint32_t) &&
       (trie_blob_size % sizeof(uint32_t)) == 0) {
     const size_t num_words = 1 + (trie_blob_size / sizeof(uint32_t));
     for (size_t i = 0; i < num_words; ++i) {
-      words[i] = absl::byteswap(words[i]);
+      uint32_t word = 0;
+      std::memcpy(&word, raw + i * sizeof(uint32_t), sizeof(uint32_t));
+      word = absl::byteswap(word);
+      std::memcpy(raw + i * sizeof(uint32_t), &word, sizeof(uint32_t));
     }
   }
 }

@@ -41,7 +41,6 @@ namespace sentencepiece::normalizer {
 class Normalizer {
  public:
   // Instantiates Normalizer with |spec|.
-  // |spec| should not be deleted until Normalizer is destroyed.
   explicit Normalizer(const NormalizerSpec& spec);
   Normalizer(const NormalizerSpec& spec, const TrainerSpec& trainer_spec);
   virtual ~Normalizer();

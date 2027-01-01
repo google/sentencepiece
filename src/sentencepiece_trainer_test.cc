@@ -17,6 +17,9 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <thread>
+#include <vector>
+
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
@@ -701,10 +704,9 @@ TEST(SentencePieceTrainerTest, MultiFileInputWithEmptyFileTest) {
   }
 
   // Multi-file TSV training including empty file should succeed without error.
-  ABSL_EXPECT_OK(SentencePieceTrainer::Train(
-      absl::StrCat("--input=", empty1, ",", tsv_file, " --input_format=tsv",
-                   " --model_prefix=", model,
-                   " --vocab_size=30 --hard_vocab_limit=false")));
+  ABSL_EXPECT_OK(SentencePieceTrainer::Train(absl::StrCat(
+      "--input=", empty1, ",", tsv_file, " --input_format=tsv",
+      " --model_prefix=", model, " --vocab_size=30 --hard_vocab_limit=false")));
 }
 
 TEST(SentencePieceTrainerTest, TsvInputWithBlankLineTest) {
@@ -722,10 +724,53 @@ TEST(SentencePieceTrainerTest, TsvInputWithBlankLineTest) {
   }
 
   // TSV training with blank lines in the middle of a file should succeed.
-  ABSL_EXPECT_OK(SentencePieceTrainer::Train(
-      absl::StrCat("--input=", tsv_file, " --input_format=tsv",
-                   " --model_prefix=", model,
-                   " --vocab_size=30 --hard_vocab_limit=false")));
+  ABSL_EXPECT_OK(SentencePieceTrainer::Train(absl::StrCat(
+      "--input=", tsv_file, " --input_format=tsv", " --model_prefix=", model,
+      " --vocab_size=30 --hard_vocab_limit=false")));
+}
+
+TEST(SentencePieceTrainerTest, NormalizerUnloadedAndConcurrentMutationTest) {
+  {
+    SentencePieceNormalizer unloaded;
+    std::string out;
+    EXPECT_FALSE(unloaded.Normalize("hello", &out).ok());
+  }
+
+  SentencePieceNormalizer sp;
+  ABSL_ASSERT_OK(sp.LoadFromRuleName("nfkc"));
+  NormalizerSpec* spec = sp.mutable_normalizer_spec();
+  spec->set_add_dummy_prefix(false);
+  spec->set_escape_whitespaces(false);
+  spec->set_remove_extra_whitespaces(false);
+
+  auto verify_concurrent = [&](absl::string_view input,
+                               absl::string_view expected) {
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+      threads.emplace_back([&]() {
+        for (int i = 0; i < 20; ++i) {
+          std::string out;
+          EXPECT_TRUE(sp.Normalize(input, &out).ok());
+          EXPECT_EQ(expected, out);
+        }
+      });
+    }
+    for (auto& th : threads) th.join();
+  };
+
+  verify_concurrent("ＡＢＣ ", "ABC ");
+
+  // Mutate a previously cached NormalizerSpec* without calling
+  // mutable_normalizer_spec() again (dirty_ == false), then normalize
+  // concurrently.
+  spec->set_remove_extra_whitespaces(true);
+  verify_concurrent("ＡＢＣ ", "ABC");
+
+  // Corrupted precompiled_charsmap via mutable_normalizer_spec() must fail
+  // even on empty input.
+  sp.mutable_normalizer_spec()->set_precompiled_charsmap("corrupt");
+  std::string out;
+  EXPECT_FALSE(sp.Normalize("", &out).ok());
 }
 }  // namespace
 }  // namespace sentencepiece

@@ -457,6 +457,36 @@ TEST(TrainerInterfaceTest, BytePiecesTest) {
     EXPECT_EQ(absl::StrFormat("<0x%02X>", i), piece.first);
     EXPECT_EQ(ModelProto::SentencePiece::BYTE, piece.second);
   }
+
+  // High pad_id leaves a 256-slot contiguous gap at [3..258].
+  {
+    TrainerSpec spec;
+    spec.set_model_prefix("model");
+    spec.add_input("input");
+    spec.set_vocab_size(400);
+    spec.set_pad_id(399);
+    spec.set_byte_fallback(true);
+    TrainerInterface gap_trainer(spec, normalizer_spec);
+    ASSERT_TRUE(gap_trainer.status().ok()) << gap_trainer.status();
+    for (int i = 0; i < 256; ++i) {
+      ASSERT_EQ(1u, gap_trainer.meta_pieces_.count(3 + i));
+      EXPECT_EQ(ModelProto::SentencePiece::BYTE,
+                gap_trainer.meta_pieces_.at(3 + i).second);
+    }
+    EXPECT_EQ("<pad>", gap_trainer.meta_pieces_.at(399).first);
+  }
+
+  // pad_id splitting [0..399] into gaps < 256 must fail cleanly.
+  {
+    TrainerSpec spec;
+    spec.set_model_prefix("model");
+    spec.add_input("input");
+    spec.set_vocab_size(400);
+    spec.set_pad_id(200);
+    spec.set_byte_fallback(true);
+    TrainerInterface bad_trainer(spec, normalizer_spec);
+    EXPECT_FALSE(bad_trainer.status().ok());
+  }
 }
 
 TEST(TrainerInterfaceTest, SerializeTest) {
@@ -800,6 +830,53 @@ TEST(TrainerInterfaceTest, AutoCharacterCoverageVerifySpecTest) {
 
   // Reset flags to defaults.
   absl::SetFlag(&FLAGS_use_sparse_pruning, false);
+}
+
+TEST(TrainerInterfaceTest, NegativeSeedSizeValidationTest) {
+  NormalizerSpec normalizer_spec;
+  TrainerSpec spec;
+  spec.set_model_prefix("model");
+  spec.add_input("input");
+  spec.set_vocab_size(100);
+  spec.set_seed_sentencepiece_size(-1);
+  TrainerInterface trainer(spec, normalizer_spec);
+  EXPECT_FALSE(trainer.status().ok());
+}
+
+TEST(TrainerInterfaceTest, ManyNestedMetaPiecesTest) {
+  // Verify >32 shared-prefix user-defined symbols match the longest prefix.
+  std::vector<std::string> sentences;
+  std::string longest(36, 'x');
+  for (int i = 0; i < 10; ++i) {
+    sentences.push_back(absl::StrCat("hello", longest, "world"));
+  }
+  std::string args =
+      "--vocab_size=60 --hard_vocab_limit=false --model_type=unigram "
+      "--user_defined_symbols=";
+  for (int len = 1; len <= 36; ++len) {
+    if (len > 1) args.push_back(',');
+    args.append(len, 'x');
+  }
+  std::string model_bytes;
+  ABSL_ASSERT_OK(SentencePieceTrainer::Train(args, sentences, &model_bytes));
+  SentencePieceProcessor sp;
+  ABSL_ASSERT_OK(sp.LoadFromSerializedProto(model_bytes));
+  std::vector<std::string> pieces;
+  ABSL_ASSERT_OK(sp.Encode(absl::StrCat("hello", longest, "world"), &pieces));
+  EXPECT_THAT(pieces, ::testing::Contains(longest));
+
+  // Embedded null byte in user_defined_symbols must return error (not throw).
+  TrainerComponents components;
+  auto* ts = components.mutable_trainer_spec();
+  ts->add_input(filesystem::JoinPath(::testing::SrcDir(), "botchan.txt"));
+  ts->set_vocab_size(30);
+  ts->set_hard_vocab_limit(false);
+  ts->add_user_defined_symbols(std::string("a\0b", 3));
+  std::string out_model;
+  const absl::Status status =
+      SentencePieceTrainer::Train(components, &out_model);
+  EXPECT_FALSE(status.ok());
+  EXPECT_THAT(status.message(), ::testing::HasSubstr("null byte"));
 }
 
 }  // namespace sentencepiece

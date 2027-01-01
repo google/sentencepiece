@@ -42,17 +42,21 @@ namespace {
 
 constexpr absl::string_view kNullPiece("\0", 1);
 
+bool IsSingleUnicodeChar(absl::string_view piece) {
+  return !piece.empty() && string_util::IsStructurallyValid(piece) &&
+         string_util::OneCharLen(piece.data()) == piece.size();
+}
+
 }  // namespace
 
 void ModelProtoManager::Reset() {
   lite_processor_.reset();
   trainer_spec_.Clear();
   normalizer_spec_.Clear();
+  unknown_fields_.clear();
   flatbuffer_view_ = absl::string_view();
   precompiled_charsmap_ = absl::string_view();
-  if constexpr (std::endian::native == std::endian::big) {
-    big_endian_charsmap_.clear();
-  }
+  big_endian_charsmap_.clear();
   min_score_ = 0.0f;
   has_trainer_spec_ = false;
   has_normalizer_spec_ = false;
@@ -89,8 +93,7 @@ absl::Status ModelProtoManager::ValidateModel(ModelProto* model_proto,
           absl::StrCat("piece [", i, "] has an invalid (NaN/Inf) score."));
     }
     if (is_char_model && sp->type() == ModelProto::SentencePiece::NORMAL &&
-        (!string_util::IsStructurallyValid(sp->piece()) ||
-         string_util::OneCharLen(sp->piece().data()) != sp->piece().size())) {
+        !IsSingleUnicodeChar(sp->piece())) {
       return absl::InternalError(
           absl::StrCat("piece [", i, "] ('", sp->piece(),
                        "') in CHAR model must be a single Unicode character."));
@@ -107,7 +110,9 @@ absl::Status ModelProtoManager::ValidateModel(ModelProto* model_proto,
       if (*unk_id >= 0) {
         return absl::InternalError("unk is already defined.");
       }
-      if (!model_proto->trainer_spec().unk_piece().empty() &&
+      if (model_proto->has_trainer_spec() &&
+          model_proto->trainer_spec().has_unk_piece() &&
+          !model_proto->trainer_spec().unk_piece().empty() &&
           sp->piece() != model_proto->trainer_spec().unk_piece()) {
         return absl::InternalError(
             absl::StrCat("unk_piece mismatch: ", sp->piece(), " vs ",
@@ -152,29 +157,9 @@ absl::Status ModelProtoManager::ValidateModel(ModelProto* model_proto,
   return absl::OkStatus();
 }
 
-void ModelProtoManager::MaybeRewriteModelProto(ModelProto* model_proto,
-                                               int unk_id) {
-  if (model_proto == nullptr) return;
-
-  if (!model_proto->has_normalizer_spec()) {
-    (void)model_proto->mutable_normalizer_spec();
-  }
-
-  if ((model_proto->has_trainer_spec() &&
-       model_proto->trainer_spec().unk_id() != unk_id) ||
-      (!model_proto->has_trainer_spec() && unk_id != 0)) {
-    model_proto->mutable_trainer_spec()->set_unk_id(unk_id);
-  }
-
-  // In 0.3.0, denormalizer_spec is deprecated and ignored during Decode
-  // (ValidateModel already logged a warning), while lite::ToFlatbuffer rejects
-  // non-empty denormalizer_spec.
-  model_proto->clear_denormalizer_spec();
-}
-
 void ModelProtoManager::PopulateMinScore() {
   min_score_ = 0.0f;
-  if (!lite_processor_ || trainer_spec_.model_type() == TrainerSpec::BPE) {
+  if (!lite_processor_ || trainer_spec_.model_type() != TrainerSpec::UNIGRAM) {
     return;
   }
   const int vocab_size = static_cast<int>(lite_processor_->vocab_size());
@@ -316,9 +301,10 @@ absl::Status ModelProtoManager::Load(std::unique_ptr<ModelProto> model_proto) {
   int unk_id = -1;
   ABSL_RETURN_IF_ERROR(ValidateModel(model_proto.get(), &unk_id));
 
-  // Always retain trainer_spec and normalizer_spec, but strip
-  // `precompiled_charsmap` from `normalizer_spec_` so it is referenced
-  // directly from the FlatBuffer via `precompiled_charsmap_`.
+  // Retain trainer_spec, normalizer_spec (stripping precompiled_charsmap so it
+  // is referenced directly from the FlatBuffer), and unknown fields (e.g.
+  // proto2 extensions).
+  unknown_fields_ = model_proto->unknown_fields();
   has_normalizer_spec_ = model_proto->has_normalizer_spec();
   if (has_normalizer_spec_) {
     normalizer_spec_ = model_proto->normalizer_spec();
@@ -326,20 +312,17 @@ absl::Status ModelProtoManager::Load(std::unique_ptr<ModelProto> model_proto) {
     normalizer_spec_.clear_precompiled_charsmap();
   }
 
-  // Preserve whether `trainer_spec` was originally present in `model_proto`
-  // before `MaybeRewriteModelProto` populates `unk_id` for FlatBuffer
-  // compilation, so `model_proto()` maintains byte-exact wire compatibility.
+  // Preserve original `trainer_spec` presence for wire-compatible
+  // reconstruction while normalizing `unk_id` on the retained spec and
+  // dropping deprecated `denormalizer_spec` for FlatBuffer compilation.
   has_trainer_spec_ = model_proto->has_trainer_spec();
-
-  // Rewrite model_proto in-place for FlatBuffer compilation; `model_proto` and
-  // its vocabulary pieces are freed immediately upon returning from Load().
-  MaybeRewriteModelProto(model_proto.get(), unk_id);
-
   if (has_trainer_spec_) {
     trainer_spec_ = model_proto->trainer_spec();
-  } else if (unk_id != 0) {
+  }
+  if (trainer_spec_.unk_id() != unk_id) {
     trainer_spec_.set_unk_id(unk_id);
   }
+  model_proto->clear_denormalizer_spec();
 
   auto fb_or =
       lite::ToFlatbuffer(*model_proto, {.skip_char_bigrams = false,
@@ -356,9 +339,7 @@ absl::Status ModelProtoManager::Load(std::unique_ptr<ModelProto> model_proto) {
   // string bytes, so `flatbuffer_view_` and `precompiled_charsmap_` remain
   // valid for the entire lifetime of `lite_processor_` (until `Reset()`).
   auto fb_buffer = std::make_shared<std::string>(std::move(*fb_or));
-  flatbuffer_view_ = *fb_buffer;
-  PopulatePrecompiledCharsmapFromFlatbuffer(flatbuffer_view_);
-
+  const absl::string_view fb_view(*fb_buffer);
   lite_processor_ =
       std::make_unique<lite::SentencePieceLiteProcessor>(std::move(fb_buffer));
   if (lite_processor_->status() != lite::StatusCode::kOk) {
@@ -369,6 +350,8 @@ absl::Status ModelProtoManager::Load(std::unique_ptr<ModelProto> model_proto) {
     return status;
   }
 
+  flatbuffer_view_ = fb_view;
+  PopulatePrecompiledCharsmapFromFlatbuffer(flatbuffer_view_);
   PopulateMinScore();
   return absl::OkStatus();
 }
@@ -382,26 +365,41 @@ absl::Status ModelProtoManager::FinalizeFlatbufferLoad(
   }
 
   const auto* fb_model = ::sentencepiece::lite::GetModelProto(fb_view.data());
-  if (fb_model == nullptr || fb_model->char_bigram_trie_blob() == nullptr ||
-      fb_model->char_bigram_trie_blob()->size() == 0) {
+  if (fb_model == nullptr) {
     Reset();
-    return absl::InvalidArgumentError(
-        "FlatBuffer model is missing char_bigram_trie_blob (must be built "
-        "with .skip_char_bigrams = false).");
+    return absl::InvalidArgumentError("Invalid FlatBuffer model.");
   }
 
-  if (fb_model->model_type() == ::sentencepiece::lite::ModelType_CHAR) {
-    const int vocab_size = static_cast<int>(lite_processor_->vocab_size());
-    for (int i = 0; i < vocab_size; ++i) {
-      if (lite_processor_->piece_type(i) == ModelProto::SentencePiece::NORMAL) {
-        const absl::string_view piece = lite_processor_->IdToPiece(i);
-        if (!string_util::IsStructurallyValid(piece) ||
-            string_util::OneCharLen(piece.data()) != piece.size()) {
-          Reset();
-          return absl::InternalError(absl::StrCat(
-              "piece [", i, "] ('", piece,
-              "') in CHAR model must be a single Unicode character."));
-        }
+  switch (fb_model->model_type()) {
+    case ::sentencepiece::lite::ModelType_UNIGRAM:
+    case ::sentencepiece::lite::ModelType_BPE:
+    case ::sentencepiece::lite::ModelType_WORD:
+    case ::sentencepiece::lite::ModelType_CHAR:
+      break;
+    default:
+      Reset();
+      return absl::InvalidArgumentError(
+          absl::StrCat("Unsupported FlatBuffer model type: ",
+                       static_cast<int>(fb_model->model_type())));
+  }
+
+  const int vocab_size = static_cast<int>(lite_processor_->vocab_size());
+  const bool is_char =
+      fb_model->model_type() == ::sentencepiece::lite::ModelType_CHAR;
+  for (int i = 0; i < vocab_size; ++i) {
+    const int piece_type = lite_processor_->piece_type(i);
+    if (!ModelProto::SentencePiece::Type_IsValid(piece_type)) {
+      Reset();
+      return absl::InvalidArgumentError(
+          absl::StrCat("piece [", i, "] has invalid type: ", piece_type));
+    }
+    if (is_char && piece_type == ModelProto::SentencePiece::NORMAL) {
+      const absl::string_view piece = lite_processor_->IdToPiece(i);
+      if (!IsSingleUnicodeChar(piece)) {
+        Reset();
+        return absl::InternalError(absl::StrCat(
+            "piece [", i, "] ('", piece,
+            "') in CHAR model must be a single Unicode character."));
       }
     }
   }
@@ -413,12 +411,14 @@ absl::Status ModelProtoManager::FinalizeFlatbufferLoad(
 
 absl::Status ModelProtoManager::LoadFromSerializedFlatbuffer(
     absl::string_view serialized) {
-  Reset();
   if (serialized.empty()) {
+    Reset();
     return absl::InvalidArgumentError("Serialized FlatBuffer is empty.");
   }
 
+  // Copy before Reset() so self-reload via `serialized_flatbuffer()` is safe.
   auto fb_buffer = std::make_shared<std::string>(serialized);
+  Reset();
   const absl::string_view fb_view(*fb_buffer);
   lite_processor_ =
       std::make_unique<lite::SentencePieceLiteProcessor>(std::move(fb_buffer));
@@ -458,8 +458,12 @@ const ModelProto& ModelProtoManager::model_proto() const {
       *proto->mutable_normalizer_spec() = normalizer_spec_;
       if (has_precompiled_charsmap_) {
         proto->mutable_normalizer_spec()->set_precompiled_charsmap(
-            precompiled_charsmap_.data(), precompiled_charsmap_.size());
+            precompiled_charsmap_.empty() ? "" : precompiled_charsmap_.data(),
+            precompiled_charsmap_.size());
       }
+    }
+    if (!unknown_fields_.empty()) {
+      *proto->mutable_unknown_fields() = unknown_fields_;
     }
 
     const int vocab_size = static_cast<int>(lite_processor_->vocab_size());

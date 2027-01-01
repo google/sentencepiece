@@ -158,9 +158,6 @@ absl::Status RewriteIds(const sentencepiece::SentencePieceProcessor& sp,
       return absl::InvalidArgumentError(
           "UNK token is not defined in this model.");
     }
-    if (!add_bos && !add_eos && !reverse && !emit_unk_piece) {
-      return absl::OkStatus();
-    }
     if (emit_unk_piece) {
       const absl::string_view unk = sp.IdToPiece(sp.unk_id());
       for (auto& piece : *tokens) {
@@ -169,20 +166,19 @@ absl::Status RewriteIds(const sentencepiece::SentencePieceProcessor& sp,
         }
       }
     }
-    if (reverse) std::reverse(tokens->begin(), tokens->end());
-    if (add_bos) {
+  }
+  if (reverse) std::reverse(tokens->begin(), tokens->end());
+  if (add_bos) {
+    if constexpr (std::is_same_v<T, std::string>) {
       tokens->insert(tokens->begin(), std::string(sp.IdToPiece(sp.bos_id())));
-    }
-    if (add_eos) {
-      tokens->emplace_back(sp.IdToPiece(sp.eos_id()));
-    }
-  } else {
-    if (!add_bos && !add_eos && !reverse) return absl::OkStatus();
-    if (reverse) std::reverse(tokens->begin(), tokens->end());
-    if (add_bos) {
+    } else {
       tokens->insert(tokens->begin(), sp.bos_id());
     }
-    if (add_eos) {
+  }
+  if (add_eos) {
+    if constexpr (std::is_same_v<T, std::string>) {
+      tokens->emplace_back(sp.IdToPiece(sp.eos_id()));
+    } else {
       tokens->push_back(sp.eos_id());
     }
   }
@@ -199,19 +195,13 @@ void RewriteIdsThrowException(const sentencepiece::SentencePieceProcessor& sp,
   if (!status.ok()) throw status;
 }
 
-absl::Status CheckIds(absl::Span<const int> ids, int num_pieces) {
+void CheckIdsThrowException(absl::Span<const int> ids, int num_pieces) {
   for (int id : ids) {
     if (id < 0 || id >= num_pieces) {
-      return absl::Status(absl::StatusCode::kOutOfRange,
-                          "piece id is out of range.");
+      throw absl::Status(absl::StatusCode::kOutOfRange,
+                         "piece id is out of range.");
     }
   }
-  return absl::OkStatus();
-}
-
-void CheckIdsThrowException(absl::Span<const int> ids, int num_pieces) {
-  auto status = CheckIds(ids, num_pieces);
-  if (!status.ok()) throw status;
 }
 
 int GetNumThreads(int num_threads) {
@@ -694,6 +684,10 @@ PYBIND11_MODULE(_sentencepiece, m) {
 
   py::class_<sentencepiece::SentencePieceProcessor>(m, "SentencePieceProcessor")
       .def(py::init<>())
+      .def("_is_loaded",
+           [](const sentencepiece::SentencePieceProcessor& self) {
+             return self.status().ok();
+           })
       .def("LoadFromFile",
            [](sentencepiece::SentencePieceProcessor& self,
               const std::string& filename) {
@@ -732,7 +726,8 @@ PYBIND11_MODULE(_sentencepiece, m) {
                    "FlatBuffer view must be a 1D contiguous buffer.");
              }
              const char* ptr = static_cast<const char*>(info.ptr);
-             const size_t size = static_cast<size_t>(info.size * info.itemsize);
+             const size_t size = static_cast<size_t>(info.size) *
+                                 static_cast<size_t>(info.itemsize);
              py::gil_scoped_release release;
              // Misaligned buffers are copied internally by
              // LoadFromFlatbufferView().

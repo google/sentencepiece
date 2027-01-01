@@ -28,6 +28,8 @@ list(APPEND SPM_LIBS
   absl::random_random
   absl::synchronization
   absl::inlined_vector
+  absl::any_invocable
+  absl::bits
   absl::function_ref
   absl::flat_hash_set
   absl::time
@@ -132,10 +134,10 @@ add_custom_command(
   COMMENT "Generating FlatBuffers C++ header sentencepiece_lite_generated.h for src"
   VERBATIM
 )
+add_custom_target(generate_src_sentencepiece_lite_fbs DEPENDS "${SPM_LITE_FBS_GEN_HDR}")
 
 include_directories(${CMAKE_CURRENT_BINARY_DIR})
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../lite)
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../third_party)
 # darts.h is included unqualified so that the Bazel build can serve it from the
 # darts-clone module; the CMake build keeps compiling the vendored copy.
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/darts_clone)
@@ -223,6 +225,7 @@ set(SPM_TEST_SRCS
 if (SPM_ENABLE_SHARED)
   add_library(sentencepiece SHARED ${SPM_SRCS})
   add_library(sentencepiece_train SHARED ${SPM_TRAIN_SRCS})
+  add_dependencies(sentencepiece generate_src_sentencepiece_lite_fbs)
   if (ANDROID)
     target_link_libraries(sentencepiece PRIVATE log)
     target_link_libraries(sentencepiece_train PRIVATE log)
@@ -231,6 +234,7 @@ endif()
 
 add_library(sentencepiece-static STATIC ${SPM_SRCS})
 add_library(sentencepiece_train-static STATIC ${SPM_TRAIN_SRCS})
+add_dependencies(sentencepiece-static generate_src_sentencepiece_lite_fbs)
 
 target_link_libraries(sentencepiece-static PRIVATE ${SPM_LIBS})
 target_link_libraries(sentencepiece_train-static PRIVATE sentencepiece-static ${SPM_LIBS})
@@ -423,6 +427,7 @@ file(TO_NATIVE_PATH "${PROJECT_SOURCE_DIR}/data" data_dir)
 
 if (SPM_BUILD_TEST)
   add_executable(spm_test test_main.cc ${SPM_TEST_SRCS})
+  add_dependencies(spm_test generate_src_sentencepiece_lite_fbs)
 
   target_link_libraries(spm_test sentencepiece sentencepiece_train ${SPM_LIBS} gtest gmock)
 

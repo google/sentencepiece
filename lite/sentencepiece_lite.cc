@@ -1146,7 +1146,7 @@ StatusCode Model::Initialize(std::string_view model_buffer) {
       }
     }
   }
-  unk_score_ = min_score - kUnkPenalty;
+  unk_score_ = (min_score == FLT_MAX ? 0.0f : min_score) - kUnkPenalty;
 
   // Byte fallback ("<0x00>".."<0xFF>") requires 256 contiguous BYTE ids.
   std::fill(std::begin(byte_to_id_), std::end(byte_to_id_), -1);

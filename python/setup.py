@@ -145,7 +145,6 @@ class build_ext_unix(_build_ext):
       cflags.append('-Wl,-strip-all')
       libs.append('-Wl,-strip-all')
 
-
     if sys.platform == 'linux':
       libs.append('-Wl,-Bsymbolic')
       libs.append('-fopenmp')

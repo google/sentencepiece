@@ -189,14 +189,14 @@ These options control how text is normalized and how spaces are processed before
     *   Pre-defined normalization rule (choose from `nmt_nfkc` (default), `nfkc`, `nmt_nfkc_cf`, `nfkc_cf`, or `identity` (no normalization)).
 *   **`normalization_rule_tsv`** (string, default: `""`)
     *   Path to a TSV file containing custom normalization rules.
-*   **`denormalization_rule_tsv`** (string, default: `""`)
-    *   Path to a TSV file containing custom denormalization rules applied during decoding.
+*   **`denormalization_rule_tsv`** (string, default: `""`, **deprecated**)
+    *   Deprecated and ignored in SentencePiece 0.3.0.
 *   **`add_dummy_prefix`** (bool, default: `true`)
     *   Prepends a dummy whitespace `▁` to the beginning of the sentence to ensure start-of-sentence words are tokenized identically to middle-of-sentence words.
 *   **`remove_extra_whitespaces`** (bool, default: `true`)
     *   Collapses duplicate internal spaces and strips leading/trailing spaces.
 *   **`escape_whitespaces`** (bool, default: `true`)
     *   Replaces normal spaces with the meta-symbol `▁` to preserve whitespace information in the token sequence.
-    *   *Note*: This is a `NormalizerSpec` property and can only be modified via Python/C++ API configuration maps, not via `spm_train` CLI flags (where it defaults to `true` for normalizer and `false` for denormalizer).
+    *   *Note*: This is a `NormalizerSpec` property and can only be modified via Python/C++ API configuration maps, not via `spm_train` CLI flags (where it defaults to `true`).
 
 

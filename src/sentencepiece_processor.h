@@ -19,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -85,7 +86,6 @@ namespace sentencepiece {
 class NBestSentencePieceText;
 class SentencePieceText;
 class ModelProto;
-class NormalizerSpec;
 
 namespace lite {
 class SentencePieceLiteProcessor;
@@ -414,7 +414,8 @@ class SentencePieceProcessor {
   [[nodiscard]] virtual int PieceToId(absl::string_view piece) const;
 
   // Returns the string representation of vocab with `id`.
-  // Returns "<unk>" if the ID is out of bounds or if no model is loaded.
+  // Returns the model's `unk_piece` if the ID is out of bounds, or "<unk>" if
+  // no model is loaded or `unk_id()` is -1.
   [[nodiscard]] virtual absl::string_view IdToPiece(int id) const;
 
   // Returns the string representation of vocab with `id`.
@@ -478,6 +479,7 @@ class SentencePieceProcessor {
  private:
   enum ExtraOption { REVERSE, BOS, EOS, UNK_PIECE };
 
+  void Reset();
   absl::Status FinishLoad();
 
   absl::Status ParseExtraOptions(absl::string_view extra_option,
@@ -491,15 +493,26 @@ class SentencePieceProcessor {
                                     std::string* detokenized,
                                     SentencePieceText* spt) const;
 
+  absl::Status DecodeIdsInternal(absl::Span<const int> ids,
+                                 std::string* detokenized,
+                                 SentencePieceText* spt) const;
+
   bool HasUnkPieceOption() const;
 
   absl::Status EncodeNormalizedInternal(
       absl::string_view normalized, std::vector<int>* ids,
       std::vector<std::string_view>* pieces = nullptr) const;
 
-  absl::Status EncodeWordNormalized(
+  void EncodeWordNormalized(
       absl::string_view normalized, std::vector<int>* ids,
       std::vector<std::string_view>* pieces = nullptr) const;
+
+  absl::Status SampleNormalizedInternal(
+      absl::string_view normalized, float alpha, std::vector<int>* ids,
+      std::vector<std::string_view>* pieces = nullptr) const;
+
+  absl::Status NBestEncodeInternal(absl::string_view input, int nbest_size,
+                                   NBestSentencePieceText* nbest_spt) const;
 
   void PopulatePieceStrings(absl::Span<const int> ids,
                             absl::Span<const std::string_view> piece_views,
@@ -516,20 +529,10 @@ class SentencePieceProcessor {
                                       std::vector<int>* ids,
                                       SentencePieceText* spt) const;
 
-  static constexpr absl::string_view kDefaultUnkPiece = "<unk>";
-  static constexpr absl::string_view kDefaultBosPiece = "<s>";
-  static constexpr absl::string_view kDefaultEosPiece = "</s>";
-  static constexpr absl::string_view kDefaultUnkSurface = " \xE2\x81\x87 ";
-
   std::unique_ptr<class ModelProtoManager> model_proto_manager_;
   const lite::SentencePieceLiteProcessor* lite_processor_ = nullptr;
 
   int model_type_ = 1;
-  absl::string_view unk_piece_ = kDefaultUnkPiece;
-  absl::string_view bos_piece_ = kDefaultBosPiece;
-  absl::string_view eos_piece_ = kDefaultEosPiece;
-  absl::string_view unk_surface_ = kDefaultUnkSurface;
-  bool byte_fallback_ = false;
   int byte0_id_ = -1;
   bool treat_whitespace_as_suffix_ = false;
   bool add_dummy_prefix_ = true;

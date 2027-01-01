@@ -58,6 +58,7 @@ __version__: str
 _OutType = type[int] | type[str] | type[bytes] | Literal["serialized_proto", "proto", "numpy", "offset_mapping"]
 _DecodeOutType = type[str] | type[bytes] | Literal["serialized_proto", "proto", "offset_mapping"]
 _StrOrBytesPath = str | bytes | os.PathLike[str] | os.PathLike[bytes]
+_BytesLike = bytes | bytearray | memoryview
 '''
 
 # Names re-exported / leaked at module scope that are not part of the API.
@@ -79,12 +80,12 @@ CLASS_ORDER = [
 
 # Reusable signature fragments (everything after the method name).
 _SPP_INIT = (
-    "(self, model_file: _StrOrBytesPath | None = ..., model_proto: bytes | None = ..., "
-    "model_flatbuffer: bytes | None = ..., model_flatbuffer_view: Any = ..., "
-    "return_type: _OutType | None = ..., add_bos: bool = ..., add_eos: bool = ..., "
+    "(self, model_file: _StrOrBytesPath | None = ..., model_proto: _BytesLike | None = ..., "
+    "out_type: _OutType | None = ..., add_bos: bool = ..., add_eos: bool = ..., "
     "reverse: bool = ..., emit_unk_piece: bool = ..., enable_sampling: bool = ..., "
     "nbest_size: int = ..., alpha: float = ..., num_threads: int = ..., "
-    "out_type: _OutType | None = ...) -> None"
+    "return_type: _OutType | None = ..., model_flatbuffer: _BytesLike | None = ..., "
+    "model_flatbuffer_view: Any = ...) -> None"
 )
 _ENCODE = (
     "(self, input: str | bytes | Sequence[str] | Sequence[bytes], return_type: _OutType | None = ..., "
@@ -137,8 +138,8 @@ _DECODE_IDS_PROTO = (
     "(self, input: int | Sequence[int] | Sequence[Sequence[int]], **kwargs: Any) -> Any"
 )
 _NORMALIZER_INIT = (
-    "(self, model_file: _StrOrBytesPath | None = ..., model_proto: bytes | None = ..., "
-    "normalizer_spec: bytes | None = ..., "
+    "(self, model_file: _StrOrBytesPath | None = ..., model_proto: _BytesLike | None = ..., "
+    "normalizer_spec: _BytesLike | None = ..., "
     "rule_tsv: _StrOrBytesPath | None = ..., rule_name: str | None = ..., "
     "norm_map: Sequence[tuple[str, str]] | None = ..., "
     "add_dummy_prefix: bool | None = ..., "
@@ -153,14 +154,13 @@ METHOD_SIGS = {
     "SentencePieceProcessor": {
         "__init__": _SPP_INIT,
         "Load": (
-            "(self, model_file: _StrOrBytesPath | None = ..., model_proto: bytes | None = ..., "
-            "model_flatbuffer: bytes | None = ..., model_flatbuffer_view: Any = ...) -> bool"
+            "(self, model_file: _StrOrBytesPath | None = ..., model_proto: _BytesLike | None = ..., "
+            "model_flatbuffer: _BytesLike | None = ..., model_flatbuffer_view: Any = ...) -> bool"
         ),
         "LoadFromFile": "(self, filename: _StrOrBytesPath) -> bool",
-        "LoadFromSerializedProto": "(self, serialized: bytes) -> bool",
-        "LoadFromSerializedFlatbuffer": "(self, serialized: bytes) -> bool",
+        "LoadFromSerializedProto": "(self, serialized: _BytesLike) -> bool",
+        "LoadFromSerializedFlatbuffer": "(self, serialized: _BytesLike) -> bool",
         "LoadFromFlatbufferView": "(self, buffer: Any) -> bool",
-
         "serialized_model_proto": "(self) -> bytes",
         "serialized_flatbuffer": "(self) -> bytes",
         "GetPieceSize": "(self) -> int",
@@ -203,42 +203,31 @@ METHOD_SIGS = {
         "EncodeAsPieces": _INPUT_KWARGS,
         "EncodeAsIds": _INPUT_KWARGS,
         "EncodeAsNumpy": _INPUT_KWARGS,
-
         "EncodeAsProto": _INPUT_KWARGS,
         "EncodeAsOffsetMapping": _INPUT_KWARGS,
-
         "ParallelEncode": _PARALLEL_ENCODE,
         "ParallelEncodeAsPieces": _INPUT_KWARGS,
         "ParallelEncodeAsIds": _INPUT_KWARGS,
         "ParallelEncodeAsNumpy": _INPUT_KWARGS,
-
         "ParallelEncodeAsProto": _INPUT_KWARGS,
-
         "SampleEncodeAsPieces": _SAMPLE_AS,
         "SampleEncodeAsIds": _SAMPLE_AS,
         "SampleEncodeAsNumpy": _SAMPLE_AS,
-
         "SampleEncodeAsProto": _SAMPLE_AS,
-
         "NBestEncode": _NBEST,
         "NBestEncodeAsPieces": _NBEST_AS,
         "NBestEncodeAsIds": _NBEST_AS,
         "NBestEncodeAsNumpy": _NBEST_AS,
-
         "NBestEncodeAsProto": _NBEST_AS,
-
-
         "Decode": _DECODE,
         "DecodePieces": _DECODE_PIECES,
         "DecodeIds": _DECODE_IDS,
-
         "DecodePiecesAsProto": _DECODE_PIECES_PROTO,
         "DecodeIdsAsProto": _DECODE_IDS_PROTO,
-
-        "from_file": "(cls, model_file: _StrOrBytesPath, return_type: _OutType | None = ..., **kwargs: Any) -> SentencePieceProcessor",
-        "from_proto": "(cls, model_proto: bytes, return_type: _OutType | None = ..., **kwargs: Any) -> SentencePieceProcessor",
-        "from_flatbuffer": "(cls, model_flatbuffer: bytes, return_type: _OutType | None = ..., **kwargs: Any) -> SentencePieceProcessor",
-        "from_flatbuffer_view": "(cls, model_flatbuffer_view: Any, return_type: _OutType | None = ..., **kwargs: Any) -> SentencePieceProcessor",
+        "from_file": "(cls, model_file: _StrOrBytesPath, *, return_type: _OutType | None = ..., **kwargs: Any) -> SentencePieceProcessor",
+        "from_proto": "(cls, model_proto: _BytesLike, *, return_type: _OutType | None = ..., **kwargs: Any) -> SentencePieceProcessor",
+        "from_flatbuffer": "(cls, model_flatbuffer: _BytesLike, *, return_type: _OutType | None = ..., **kwargs: Any) -> SentencePieceProcessor",
+        "from_flatbuffer_view": "(cls, model_flatbuffer_view: Any, *, return_type: _OutType | None = ..., **kwargs: Any) -> SentencePieceProcessor",
 
         "Normalize": _NORMALIZE,
         "Tokenize": _ENCODE,
@@ -274,8 +263,8 @@ STATIC_METHODS = {("SentencePieceTrainer", "Train")}
 # Module-level free functions.
 FUNCTION_SIGS = {
     "ConvertToFlatbuffer": (
-        "(model_file: _StrOrBytesPath | None = ..., model_proto: Any | bytes | None = ..., "
-        "serialized_model_proto: bytes | None = ..., output_file: _StrOrBytesPath | None = ..., "
+        "(model_file: _StrOrBytesPath | None = ..., model_proto: Any | None = ..., "
+        "serialized_model_proto: _BytesLike | None = ..., output_file: _StrOrBytesPath | None = ..., "
         "skip_char_bigrams: bool = ..., treat_null_byte_as_unused: bool = ..., "
         "allow_unsupported_model_type: bool = ...) -> bytes | None"
     ),

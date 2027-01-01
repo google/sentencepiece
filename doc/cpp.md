@@ -138,7 +138,7 @@ std::vector<int> ids;
 processor.SampleEncode("This is a test.", -1, 0.2, &ids);
 ```
 
-`SampleEncode` samples directly from the full lattice using inverse temperature `alpha` for Unigram (exact lattice-free Backward-Filtering, Forward-Sampling) or dropout probability `alpha` for BPE ([BPE-Dropout](https://arxiv.org/abs/1910.13267)).
+`SampleEncode` samples directly from the full lattice (`nbest_size` is ignored in 0.3.0) using inverse temperature `alpha` for Unigram (exact lattice-free Backward-Filtering, Forward-Sampling; `alpha = 0.0` returns deterministic Viterbi) or dropout probability `alpha` for BPE ([BPE-Dropout](https://arxiv.org/abs/1910.13267)).
 
 ---
 

@@ -36,7 +36,7 @@
 #include "absl/strings/str_replace.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
-#include "builder.h"
+#include "darts.h"
 #include "filesystem.h"
 #include "normalizer.h"
 #include "ret_check.h"
@@ -76,6 +76,7 @@ namespace {
 absl::Status VerifySpec(const TrainerSpec& trainer_spec,
                         const TrainerComponents& components) {
   RET_CHECK_GT(trainer_spec.vocab_size(), 0);
+  RET_CHECK_GE(trainer_spec.seed_sentencepiece_size(), 0);
 
   if (trainer_spec.model_type() == TrainerSpec::UNIGRAM ||
       trainer_spec.model_type() == TrainerSpec::BPE) {
@@ -457,30 +458,64 @@ END:
   // Normalize and removes empty string.
   {
     const normalizer::Normalizer normalizer(normalizer_spec_, trainer_spec_);
-    normalizer::Builder::CharsMap meta_pieces_map;
-    const auto boundary_chars =
-        string_util::UTF8ToUnicodeText(kPretokenizationBoundaryStr);
-    for (const auto& it : meta_pieces_) {
-      LOG(INFO) << "Adding meta_piece: " << it.second.first;
-      auto src_chars = string_util::UTF8ToUnicodeText(it.second.first);
-      if (!src_chars.empty() && src_chars != boundary_chars) {
-        meta_pieces_map[std::move(src_chars)] = boundary_chars;
+    std::vector<absl::string_view> meta_keys;
+    meta_keys.reserve(meta_pieces_.size());
+    for (const auto& [unused_id, entry] : meta_pieces_) {
+      LOG(INFO) << "Adding meta_piece: " << entry.first;
+      RET_CHECK(entry.first.find('\0') == std::string::npos)
+          << "Meta piece must not contain null byte.";
+      if (!entry.first.empty() && entry.first != kPretokenizationBoundaryStr) {
+        meta_keys.push_back(entry.first);
       }
     }
-    std::unique_ptr<normalizer::Normalizer> meta_pieces_matcher;
-    if (!meta_pieces_map.empty()) {
-      NormalizerSpec meta_pieces_spec;
-      meta_pieces_spec.set_add_dummy_prefix(false);
-      meta_pieces_spec.set_remove_extra_whitespaces(false);
-      meta_pieces_spec.set_escape_whitespaces(false);
-      std::string blob;
-      ABSL_RETURN_IF_ERROR(
-          normalizer::Builder::CompileCharsMap(meta_pieces_map, &blob));
-      meta_pieces_spec.set_precompiled_charsmap(std::move(blob));
-      meta_pieces_matcher =
-          std::make_unique<normalizer::Normalizer>(meta_pieces_spec);
-      ABSL_RETURN_IF_ERROR(meta_pieces_matcher->status());
+    std::unique_ptr<Darts::DoubleArray> meta_pieces_trie;
+    if (!meta_keys.empty()) {
+      std::sort(meta_keys.begin(), meta_keys.end());
+      meta_keys.erase(std::unique(meta_keys.begin(), meta_keys.end()),
+                      meta_keys.end());
+      std::vector<const char*> key_ptrs(meta_keys.size());
+      std::vector<size_t> key_lens(meta_keys.size());
+      for (size_t i = 0; i < meta_keys.size(); ++i) {
+        key_ptrs[i] = meta_keys[i].data();
+        key_lens[i] = meta_keys[i].size();
+      }
+      meta_pieces_trie = std::make_unique<Darts::DoubleArray>();
+      RET_CHECK_EQ(0, meta_pieces_trie->build(
+                          key_ptrs.size(), const_cast<char**>(key_ptrs.data()),
+                          key_lens.data(), nullptr));
     }
+
+    auto replace_meta_pieces = [&meta_pieces_trie](std::string* text) {
+      if (!meta_pieces_trie || text->empty()) return;
+      std::string out;
+      size_t pos = 0;
+      size_t copied = 0;
+      while (pos < text->size()) {
+        size_t node_pos = 0;
+        size_t match_len = 0;
+        for (size_t j = pos; j < text->size() && (*text)[j] != '\0'; ++j) {
+          size_t key_pos = 0;
+          const int val = meta_pieces_trie->traverse(text->data() + j, node_pos,
+                                                     key_pos, 1);
+          if (val == -2) break;
+          if (val >= 0) match_len = j - pos + 1;
+        }
+        if (match_len > 0) {
+          if (out.empty()) out.reserve(text->size());
+          out.append(text->data() + copied, pos - copied);
+          out.append(kPretokenizationBoundaryStr);
+          pos += match_len;
+          copied = pos;
+        } else {
+          pos += std::min<size_t>(string_util::OneCharLen(text->data() + pos),
+                                  text->size() - pos);
+        }
+      }
+      if (copied > 0) {
+        out.append(text->data() + copied, text->size() - copied);
+        *text = std::move(out);
+      }
+    };
 
     LOG(INFO) << "Normalizing sentences...";
     RET_CHECK(!sentences_.empty());
@@ -491,9 +526,7 @@ END:
         [&](size_t i) -> absl::Status {
           auto* s = &sentences_[i].first;
           *s = normalizer.Normalize(*s);
-          if (meta_pieces_matcher != nullptr) {
-            *s = meta_pieces_matcher->Normalize(*s);
-          }
+          replace_meta_pieces(s);
           if (components_.pretokenizer) {
             const auto chunks = components_.pretokenizer(*s);
             if (!components_.allow_inconsistent_pretokenization) {
@@ -923,9 +956,15 @@ absl::Status TrainerInterface::InitMetaPieces() {
   }
 
   if (trainer_spec_.byte_fallback()) {
-    if (!meta_pieces_.empty()) {
-      id = std::max(id, meta_pieces_.rbegin()->first + 1);
+    int byte_start = 0;
+    for (const auto& [occupied_id, unused] : meta_pieces_) {
+      if (occupied_id - byte_start >= 256) break;
+      byte_start = occupied_id + 1;
     }
+    RET_CHECK_LE(byte_start, trainer_spec_.vocab_size() - 256)
+        << "Not enough contiguous vocabulary slots for 256 byte_fallback "
+           "pieces.";
+    id = byte_start;
     for (int i = 0; i < 256; ++i) {
       ABSL_RETURN_IF_ERROR(
           insert_meta_symbol(ByteToPiece(i), ModelProto::SentencePiece::BYTE));

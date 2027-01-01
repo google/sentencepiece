@@ -16,7 +16,6 @@
 #define UTIL_H_
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <random>

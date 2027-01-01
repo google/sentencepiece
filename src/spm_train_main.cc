@@ -116,7 +116,7 @@ ABSL_FLAG(std::string, normalization_rule_name, "nmt_nfkc",
 ABSL_FLAG(std::string, normalization_rule_tsv, "",
           "Normalization rule TSV file. ");
 ABSL_FLAG(std::string, denormalization_rule_tsv, "",
-          "Denormalization rule TSV file.");
+          "Deprecated and ignored in SentencePiece 0.3.0.");
 ABSL_FLAG(bool, add_dummy_prefix, kDefaultNormalizerSpec.add_dummy_prefix(),
           "Add dummy whitespace at the beginning of text");
 ABSL_FLAG(bool, remove_extra_whitespaces,

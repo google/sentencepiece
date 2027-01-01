@@ -99,7 +99,7 @@ class BoundedPriorityQueue {
 
   std::vector<std::pair<std::string, float>> Get() {
     struct ItemScore {
-      std::string* key;
+      const std::string* key;
       float score;
     };
 
@@ -107,10 +107,10 @@ class BoundedPriorityQueue {
     items.reserve(data_.size());
     const float power = absl::GetFlag(FLAGS_seed_piece_length_power);
 
-    for (auto& [key, freq] : data_) {
+    for (const auto& [key, freq] : data_) {
       if (freq < 2) continue;
       const float score = CalculatePieceScore(key, freq, power);
-      items.push_back({const_cast<std::string*>(&key), score});
+      items.push_back({&key, score});
     }
 
     std::sort(
@@ -124,7 +124,7 @@ class BoundedPriorityQueue {
     const size_t keep = std::min(items.size(), max_capacity_);
     results.reserve(keep);
     for (size_t i = 0; i < keep; ++i) {
-      results.emplace_back(std::move(*items[i].key), items[i].score);
+      results.emplace_back(*items[i].key, items[i].score);
     }
     data_.clear();
     return results;
@@ -177,8 +177,7 @@ class BoundedPriorityQueue {
     absl::flat_hash_map<std::string, uint64_t> new_data;
     new_data.reserve(keep);
     for (size_t i = 0; i < keep; ++i) {
-      auto& mutable_kv = const_cast<MapPair&>(*tmp[i].kv);
-      new_data.emplace(std::move(mutable_kv.first), mutable_kv.second);
+      new_data.emplace(tmp[i].kv->first, tmp[i].kv->second);
     }
     data_ = std::move(new_data);
   }
@@ -206,6 +205,21 @@ inline float LogSumExp(float x, float y, bool init_mode) {
   }
 }
 
+size_t GetEffectiveSeedSize(const TrainerSpec& spec) {
+  return spec.seed_sentencepiece_size() == 0
+             ? std::max<size_t>(100000,
+                                static_cast<size_t>(spec.vocab_size()) * 8)
+             : static_cast<size_t>(spec.seed_sentencepiece_size());
+}
+
+Lattice::Node* FindSelfNode(const Lattice& lattice, int piece_id) {
+  const uint32_t full_len = static_cast<uint32_t>(lattice.size());
+  for (Lattice::Node* node : lattice.begin_nodes(0)) {
+    if (node->id == piece_id && node->length == full_len) return node;
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 Lattice::Lattice() {
@@ -217,7 +231,9 @@ const std::vector<Lattice::Node*>& Lattice::begin_nodes(int pos) const {
   return begin_nodes_[pos];
 }
 
-int Lattice::size() const { return std::max<int>(0, surface_.size() - 1); }
+int Lattice::size() const {
+  return surface_.empty() ? 0 : static_cast<int>(surface_.size() - 1);
+}
 
 int Lattice::utf8_size() const { return sentence_.size(); }
 
@@ -253,8 +269,8 @@ void Lattice::SetSentence(absl::string_view sentence) {
   surface_.reserve(sentence.size() + 1);
 
   while (!sentence.empty()) {
-    const int mblen = std::min<int>(string_util::OneCharLen(sentence.data()),
-                                    sentence.size());
+    const size_t mblen = std::min<size_t>(
+        string_util::OneCharLen(sentence.data()), sentence.size());
     surface_.push_back(sentence.data());
     sentence.remove_prefix(mblen);
   }
@@ -286,7 +302,7 @@ void Lattice::SetSentence(absl::string_view sentence) {
 
 Lattice::Node* Lattice::Insert(int pos, int length) {
   const int len = size();
-  if (pos < 0 || length <= 0 || pos + length > len) {
+  if (pos < 0 || length <= 0 || length > len - pos) {
     LOG(ERROR) << "Invalid node position or length: pos=" << pos
                << " length=" << length << " size=" << len;
     return nullptr;
@@ -393,6 +409,7 @@ float Lattice::PopulateMarginal(float freq,
   if (expected == nullptr) return 0.0;
 
   const size_t len = size();
+  if (len == 0) return 0.0;
   const auto alpha = ForwardAlgorithm();
   const auto beta = BackwardAlgorithm();
 
@@ -417,13 +434,11 @@ const TrainerModel::SentencePieces& TrainerModel::GetSentencePieces() const {
   return sentencepieces_;
 }
 
-void TrainerModel::BuildTrie(
-    std::vector<std::pair<absl::string_view, int>>* pieces) {
-  if (!status().ok()) return;
-
+absl::Status TrainerModel::BuildTrie(
+    std::vector<std::pair<absl::string_view, int>>* pieces,
+    Darts::DoubleArray* trie, int* trie_results_size) {
   if (pieces->empty()) {
-    status_ = absl::InternalError("no pieces are loaded.");
-    return;
+    return absl::InternalError("no pieces are loaded.");
   }
 
   std::sort(pieces->begin(), pieces->end());
@@ -437,25 +452,26 @@ void TrainerModel::BuildTrie(
     value[i] = (*pieces)[i].second;
   }
 
-  trie_ = std::make_unique<Darts::DoubleArray>();
-  if (trie_->build(key.size(), const_cast<char**>(&key[0]),
-                   const_cast<size_t*>(&length[0]), &value[0]) != 0) {
-    status_ = absl::InternalError("cannot build double-array.");
-    return;
+  if (trie->build(key.size(), const_cast<char**>(&key[0]),
+                  const_cast<size_t*>(&length[0]), &value[0]) != 0) {
+    return absl::InternalError("cannot build double-array.");
   }
 
   const int kMaxTrieResultsSize = 1024;
   std::vector<Darts::DoubleArray::result_pair_type> results(
       kMaxTrieResultsSize);
-  trie_results_size_ = 0;
+  int max_results = 0;
   for (const auto& p : *pieces) {
-    const int num_nodes = trie_->commonPrefixSearch(
+    const int num_nodes = trie->commonPrefixSearch(
         p.first.data(), results.data(), results.size(), p.first.size());
-    trie_results_size_ = std::max(trie_results_size_, num_nodes);
+    max_results = std::max(max_results, num_nodes);
   }
 
-  if (trie_results_size_ == 0)
-    status_ = absl::InternalError("no entry is found in the trie.");
+  if (max_results == 0) {
+    return absl::InternalError("no entry is found in the trie.");
+  }
+  *trie_results_size = max_results;
+  return absl::OkStatus();
 }
 
 void TrainerModel::PopulateNodes(Lattice* lattice) const {
@@ -479,7 +495,7 @@ void TrainerModel::PopulateNodes(Lattice* lattice) const {
     const size_t num_nodes =
         std::min<size_t>(trie_->commonPrefixSearch(
                              begin, trie_results.data(), trie_results.size(),
-                             static_cast<int>(end - begin)),
+                             static_cast<size_t>(end - begin)),
                          trie_results.size());
 
     bool has_single_node = false;
@@ -509,22 +525,26 @@ void TrainerModel::PopulateNodes(Lattice* lattice) const {
 }
 
 absl::Status TrainerModel::SetSentencePieces(SentencePieces&& sentencepieces) {
-  sentencepieces_ = std::move(sentencepieces);
-
-  min_score_ = FLT_MAX;
+  float min_score = FLT_MAX;
   std::vector<std::pair<absl::string_view, int>> pieces;
-  pieces.reserve(sentencepieces_.size());
+  pieces.reserve(sentencepieces.size());
 
-  for (size_t i = 0; i < sentencepieces_.size(); ++i) {
-    const absl::string_view w = sentencepieces_[i].first;  // piece
-    const float score = sentencepieces_[i].second;         // score.
+  for (size_t i = 0; i < sentencepieces.size(); ++i) {
+    const float score = sentencepieces[i].second;
     RET_CHECK(std::isfinite(score));
-    pieces.emplace_back(w, i);
-    min_score_ = std::min(min_score_, score);
+    pieces.emplace_back(sentencepieces[i].first, i);
+    min_score = std::min(min_score, score);
   }
 
-  BuildTrie(&pieces);
-  return status();
+  auto trie = std::make_unique<Darts::DoubleArray>();
+  int trie_results_size = 0;
+  ABSL_RETURN_IF_ERROR(BuildTrie(&pieces, trie.get(), &trie_results_size));
+
+  sentencepieces_ = std::move(sentencepieces);
+  min_score_ = min_score;
+  trie_ = std::move(trie);
+  trie_results_size_ = trie_results_size;
+  return absl::OkStatus();
 }
 
 TrainerModel::SentencePieces Trainer::MakeSeedSentencePieces() {
@@ -562,11 +582,7 @@ TrainerModel::SentencePieces Trainer::LoadSeedSentencePiecesFromFile(
 
   auto seed_sentencepieces_file = sentencepiece::filesystem::NewReadableFile(
       trainer_spec_.seed_sentencepieces_file());
-  const size_t effective_seed_size =
-      trainer_spec_.seed_sentencepiece_size() == 0
-          ? std::max<size_t>(
-                100000, static_cast<size_t>(trainer_spec_.vocab_size()) * 8)
-          : static_cast<size_t>(trainer_spec_.seed_sentencepiece_size());
+  const size_t effective_seed_size = GetEffectiveSeedSize(trainer_spec_);
   std::string line;
   int64_t freq = 1;
   int skipped_sentencepieces = 0;
@@ -618,14 +634,11 @@ TrainerModel::SentencePieces Trainer::MakeSeedSentencePiecesFromCorpus(
     seed_sentencepieces.emplace_back(it);
   }
 
-  size_t effective_seed_size =
-      static_cast<size_t>(trainer_spec_.seed_sentencepiece_size());
-  if (effective_seed_size == 0) {
-    const size_t vocab_size = trainer_spec_.vocab_size();
-    effective_seed_size = std::max<size_t>(100000, vocab_size * 8);
+  const size_t effective_seed_size = GetEffectiveSeedSize(trainer_spec_);
+  if (trainer_spec_.seed_sentencepiece_size() == 0) {
     LOG(INFO) << "Dynamically scaled seed_sentencepiece_size to "
-              << effective_seed_size << " (8x target_vocab_size=" << vocab_size
-              << ")";
+              << effective_seed_size
+              << " (8x target_vocab_size=" << trainer_spec_.vocab_size() << ")";
   } else {
     LOG(INFO) << "Using explicit seed_sentencepiece_size="
               << effective_seed_size;
@@ -727,7 +740,6 @@ TrainerModel::SentencePieces Trainer::MakeSeedSentencePiecesFromCorpus(
     stack.push_back({0, 0});
 
     int64_t node_num = 0;
-    int64_t valid_maximal_nodes = 0;
 
     for (int32_t i = 1; i <= n32; ++i) {
       int32_t lcp_val = (i < n32) ? LCP32[i] : 0;
@@ -791,7 +803,6 @@ TrainerModel::SentencePieces Trainer::MakeSeedSentencePiecesFromCorpus(
             return;
           }
 
-          valid_maximal_nodes++;
           queue.Add(piece, freq);
         };
         process_interval();
@@ -928,14 +939,7 @@ TrainerModel::SentencePieces Trainer::PruneSentencePieces(
     lattice.SetSentence(w.first);
     model.PopulateNodes(&lattice);
 
-    Lattice::Node* self_node = nullptr;
-    for (Lattice::Node* node : lattice.begin_nodes(0)) {
-      if (node->id == static_cast<int>(i) &&
-          node->length == static_cast<uint32_t>(lattice.size())) {
-        self_node = node;
-        break;
-      }
-    }
+    Lattice::Node* self_node = FindSelfNode(lattice, static_cast<int>(i));
     if (!self_node) {
       always_keep[i] = false;
       continue;
@@ -1064,16 +1068,7 @@ TrainerModel::SentencePieces Trainer::PruneUnreachableSentencePieces(
     lattice.SetSentence(w.first);
     model.PopulateNodes(&lattice);
 
-    // Find the self-node covering the entire length of the sentencepiece.
-    Lattice::Node* self_node = nullptr;
-    for (Lattice::Node* node : lattice.begin_nodes(0)) {
-      if (node->id == static_cast<int>(i) &&
-          node->length == static_cast<uint32_t>(lattice.size())) {
-        self_node = node;
-        break;
-      }
-    }
-
+    Lattice::Node* self_node = FindSelfNode(lattice, static_cast<int>(i));
     if (!self_node) continue;
 
     // Exclude `self_node` to force Viterbi to find the best alternative path.
@@ -1150,7 +1145,6 @@ absl::Status Trainer::Train() {
 
   TrainerModel model;
 
-  ABSL_RETURN_IF_ERROR(model.status());
   ABSL_RETURN_IF_ERROR(LoadSentences());
   // Note: Prerequisites for auto_character_coverage (e.g.,
   // --use_sparse_pruning=true and --byte_fallback=true) are already validated

@@ -122,9 +122,19 @@ inline bool IsUnusedId(const lite::SentencePieceLiteProcessor& processor,
 SentencePieceProcessor::SentencePieceProcessor() = default;
 SentencePieceProcessor::~SentencePieceProcessor() = default;
 
-absl::Status SentencePieceProcessor::Load(absl::string_view filename) {
+void SentencePieceProcessor::Reset() {
   lite_processor_ = nullptr;
   model_proto_manager_.reset();
+  model_type_ = TrainerSpec::UNIGRAM;
+  byte0_id_ = -1;
+  treat_whitespace_as_suffix_ = false;
+  add_dummy_prefix_ = true;
+  remove_extra_whitespaces_ = true;
+  status_ = absl::FailedPreconditionError("Model is not initialized.");
+}
+
+absl::Status SentencePieceProcessor::Load(absl::string_view filename) {
+  Reset();
   auto model_proto = std::make_unique<ModelProto>();
   status_ = io::LoadModelProto(filename, model_proto.get());
   if (!status_.ok()) return status_;
@@ -143,8 +153,7 @@ absl::Status SentencePieceProcessor::Load(const ModelProto& model_proto) {
 
 absl::Status SentencePieceProcessor::LoadFromSerializedProto(
     absl::string_view serialized) {
-  lite_processor_ = nullptr;
-  model_proto_manager_.reset();
+  Reset();
   auto model_proto = std::make_unique<ModelProto>();
   if (!model_proto->ParseFromArray(serialized.data(), serialized.size())) {
     status_ = absl::InternalError(
@@ -157,38 +166,38 @@ absl::Status SentencePieceProcessor::LoadFromSerializedProto(
 
 absl::Status SentencePieceProcessor::LoadFromSerializedFlatbuffer(
     absl::string_view serialized) {
-  lite_processor_ = nullptr;
-  model_proto_manager_ = std::make_unique<ModelProtoManager>();
-  status_ = model_proto_manager_->LoadFromSerializedFlatbuffer(serialized);
-  if (!status_.ok()) {
-    model_proto_manager_.reset();
-    return status_;
-  }
+  // Copy/load before Reset() so self-reload via `serialized_flatbuffer()` does
+  // not read freed memory.
+  auto manager = std::make_unique<ModelProtoManager>();
+  absl::Status st = manager->LoadFromSerializedFlatbuffer(serialized);
+  Reset();
+  status_ = std::move(st);
+  if (!status_.ok()) return status_;
+  model_proto_manager_ = std::move(manager);
   return FinishLoad();
 }
 
 absl::Status SentencePieceProcessor::LoadFromFlatbufferView(
     absl::string_view flatbuffer_view) {
-  lite_processor_ = nullptr;
-  model_proto_manager_ = std::make_unique<ModelProtoManager>();
-  status_ = model_proto_manager_->LoadFromFlatbufferView(flatbuffer_view);
-  if (!status_.ok()) {
-    model_proto_manager_.reset();
-    return status_;
-  }
+  Reset();
+  auto manager = std::make_unique<ModelProtoManager>();
+  status_ = manager->LoadFromFlatbufferView(flatbuffer_view);
+  if (!status_.ok()) return status_;
+  model_proto_manager_ = std::move(manager);
   return FinishLoad();
 }
 
 absl::Status SentencePieceProcessor::Load(
     std::unique_ptr<ModelProto> model_proto) {
-  RET_CHECK(model_proto != nullptr);
-  lite_processor_ = nullptr;
-  model_proto_manager_ = std::make_unique<ModelProtoManager>();
-  status_ = model_proto_manager_->Load(std::move(model_proto));
-  if (!status_.ok()) {
-    model_proto_manager_.reset();
+  Reset();
+  if (model_proto == nullptr) {
+    status_ = absl::InternalError("model_proto is null.");
     return status_;
   }
+  auto manager = std::make_unique<ModelProtoManager>();
+  status_ = manager->Load(std::move(model_proto));
+  if (!status_.ok()) return status_;
+  model_proto_manager_ = std::move(manager);
   return FinishLoad();
 }
 
@@ -196,24 +205,18 @@ absl::Status SentencePieceProcessor::FinishLoad() {
   lite_processor_ = model_proto_manager_->lite_processor();
   const auto& ts = model_proto_manager_->trainer_spec();
   model_type_ = ts.model_type();
-  unk_piece_ = ts.unk_piece().empty() ? kDefaultUnkPiece : ts.unk_piece();
-  bos_piece_ = ts.bos_piece().empty() ? kDefaultBosPiece : ts.bos_piece();
-  eos_piece_ = ts.eos_piece().empty() ? kDefaultEosPiece : ts.eos_piece();
-  unk_surface_ = ts.has_unk_surface() ? ts.unk_surface() : kDefaultUnkSurface;
   treat_whitespace_as_suffix_ = ts.treat_whitespace_as_suffix();
   if (model_proto_manager_->has_normalizer_spec()) {
     const auto& ns = model_proto_manager_->normalizer_spec();
     add_dummy_prefix_ = ns.add_dummy_prefix();
     remove_extra_whitespaces_ = ns.remove_extra_whitespaces();
-  } else {
-    add_dummy_prefix_ = true;
-    remove_extra_whitespaces_ = true;
   }
 
   const int byte0 = lite_processor_->PieceToId("<0x00>");
-  byte_fallback_ =
-      ts.byte_fallback() && byte0 >= 0 && IsByteId(*lite_processor_, byte0);
-  byte0_id_ = byte_fallback_ ? byte0 : -1;
+  byte0_id_ =
+      (ts.byte_fallback() && byte0 >= 0 && IsByteId(*lite_processor_, byte0))
+          ? byte0
+          : -1;
 
   status_ = absl::OkStatus();
   return status_;
@@ -257,14 +260,15 @@ absl::Status SentencePieceProcessor::EncodeNormalizedInternal(
   if (normalized.empty()) return absl::OkStatus();
 
   if (model_type_ == TrainerSpec::WORD) {
-    return EncodeWordNormalized(normalized, ids, pieces);
+    EncodeWordNormalized(normalized, ids, pieces);
+    return absl::OkStatus();
   }
   return ToAbslStatus(
       lite_processor_->EncodeNormalized(normalized, ids, pieces),
       "EncodeNormalized failed.");
 }
 
-absl::Status SentencePieceProcessor::EncodeWordNormalized(
+void SentencePieceProcessor::EncodeWordNormalized(
     absl::string_view normalized, std::vector<int>* ids,
     std::vector<std::string_view>* pieces) const {
   const int unk = lite_processor_->unk_id();
@@ -279,7 +283,6 @@ absl::Status SentencePieceProcessor::EncodeWordNormalized(
     AppendEmittedPiece(id, unk, byte0_id_, std::string_view(w.data(), w.size()),
                        ids, pieces);
   }
-  return absl::OkStatus();
 }
 
 void SentencePieceProcessor::PopulatePieceStrings(
@@ -289,10 +292,9 @@ void SentencePieceProcessor::PopulatePieceStrings(
   pieces->reserve(ids.size());
   for (size_t i = 0; i < ids.size(); ++i) {
     const int id = ids[i];
-    if (IsByteId(*lite_processor_, id)) {
+    if (IsByteId(*lite_processor_, id) ||
+        (has_unk_piece && IsUnknownId(*lite_processor_, id))) {
       pieces->emplace_back(lite_processor_->IdToPiece(id));
-    } else if (IsUnknownId(*lite_processor_, id) && has_unk_piece) {
-      pieces->emplace_back(unk_piece_);
     } else {
       pieces->emplace_back(piece_views[i]);
     }
@@ -326,10 +328,8 @@ absl::Status SentencePieceProcessor::Encode(absl::string_view input,
       ABSL_RETURN_IF_ERROR(ToAbslStatus(code, "Encode failed."));
     } else {
       std::string normalized;
-      ABSL_RETURN_IF_ERROR(
-          Normalize(input, &normalized, /*norm_to_orig=*/nullptr));
-      ABSL_RETURN_IF_ERROR(
-          EncodeWordNormalized(normalized, ids, /*pieces=*/nullptr));
+      ABSL_RETURN_IF_ERROR(Normalize(input, &normalized));
+      EncodeWordNormalized(normalized, ids, /*pieces=*/nullptr);
     }
   }
   return ApplyExtraOptions(encode_extra_options_, ids);
@@ -349,22 +349,7 @@ absl::Status SentencePieceProcessor::Decode(
 
 absl::Status SentencePieceProcessor::Decode(absl::Span<const int> ids,
                                             std::string* detokenized) const {
-  RET_CHECK_STATUS_STL(detokenized);
-  if (ids.empty()) {
-    return absl::OkStatus();
-  }
-
-  absl::Span<const int> active_ids = ids;
-  std::vector<int> work_ids;
-  if (!decode_extra_options_.empty()) {
-    work_ids.assign(ids.begin(), ids.end());
-    ABSL_RETURN_IF_ERROR(ApplyExtraOptions(decode_extra_options_, &work_ids));
-    active_ids = work_ids;
-  }
-
-  const auto code = lite_processor_->Decode(
-      lite::Span<const int>(active_ids.data(), active_ids.size()), detokenized);
-  return ToAbslStatus(code, "Decode failed.");
+  return DecodeIdsInternal(ids, detokenized, /*spt=*/nullptr);
 }
 
 absl::Status SentencePieceProcessor::NBestEncode(
@@ -374,7 +359,7 @@ absl::Status SentencePieceProcessor::NBestEncode(
 
   Arena arena;
   auto* spt = Arena::Create<NBestSentencePieceText>(&arena);
-  ABSL_RETURN_IF_ERROR(NBestEncode(input, nbest_size, spt));
+  ABSL_RETURN_IF_ERROR(NBestEncodeInternal(input, nbest_size, spt));
   pieces->reserve(spt->nbests().size());
   for (const auto& nbest : spt->nbests()) {
     std::vector<std::string>& result = pieces->emplace_back();
@@ -394,7 +379,7 @@ absl::Status SentencePieceProcessor::NBestEncode(
 
   Arena arena;
   auto* spt = Arena::Create<NBestSentencePieceText>(&arena);
-  ABSL_RETURN_IF_ERROR(NBestEncode(input, nbest_size, spt));
+  ABSL_RETURN_IF_ERROR(NBestEncodeInternal(input, nbest_size, spt));
   ids->reserve(spt->nbests().size());
   for (const auto& nbest : spt->nbests()) {
     std::vector<int>& result = ids->emplace_back();
@@ -407,53 +392,56 @@ absl::Status SentencePieceProcessor::NBestEncode(
   return absl::OkStatus();
 }
 
-absl::Status SentencePieceProcessor::SampleEncode(
-    absl::string_view input, int nbest_size, float alpha,
-    std::vector<std::string>* pieces) const {
-  RET_CHECK_STATUS_STL(pieces);
-
-  Arena arena;
-  auto* spt = Arena::Create<SentencePieceText>(&arena);
-  ABSL_RETURN_IF_ERROR(SampleEncode(input, nbest_size, alpha, spt));
-  pieces->reserve(spt->pieces().size());
-  for (const auto& sp : spt->pieces()) {
-    pieces->emplace_back(sp.piece());
-  }
-
-  return absl::OkStatus();
-}
-
 // Note: `nbest_size` is retained for API compatibility with upstream
 // SentencePieceProcessor. `SentencePieceLiteProcessor::SampleNormalized`
 // samples directly from the full lattice (exact Backward-Filtering
 // Forward-Sampling for Unigram, BPE-dropout for BPE), which is equivalent to
 // exact full-lattice sampling (`nbest_size = -1`).
-absl::Status SentencePieceProcessor::SampleEncode(absl::string_view input,
-                                                  int /*nbest_size*/,
-                                                  float alpha,
-                                                  std::vector<int>* ids) const {
-  RET_CHECK_STATUS_STL(ids);
+absl::Status SentencePieceProcessor::SampleNormalizedInternal(
+    absl::string_view normalized, float alpha, std::vector<int>* ids,
+    std::vector<std::string_view>* pieces) const {
   RET_CHECK(std::isfinite(alpha));
   RET_CHECK_GE(alpha, 0.0f);
   RET_CHECK(model_type_ == TrainerSpec::UNIGRAM ||
             model_type_ == TrainerSpec::BPE)
       << "SampleEncode is not available for the current model.";
-
-  if (input.empty()) {
-    return ApplyExtraOptions(encode_extra_options_, ids);
-  }
-
-  std::string normalized;
-  ABSL_RETURN_IF_ERROR(Normalize(input, &normalized, /*norm_to_orig=*/nullptr));
+  if (normalized.empty()) return absl::OkStatus();
 
   auto* mt = random::GetRandomGenerator();
   auto uniform_sampler = [mt]() -> float {
     return absl::Uniform<float>(*mt, 0.0f, 1.0f);
   };
+  return ToAbslStatus(lite_processor_->SampleNormalized(
+                          normalized, alpha, uniform_sampler, ids, pieces),
+                      "SampleNormalized failed.");
+}
 
-  const auto code = lite_processor_->SampleNormalized(
-      normalized, alpha, uniform_sampler, ids, /*pieces=*/nullptr);
-  ABSL_RETURN_IF_ERROR(ToAbslStatus(code, "SampleNormalized failed."));
+absl::Status SentencePieceProcessor::SampleEncode(
+    absl::string_view input, int /*nbest_size*/, float alpha,
+    std::vector<std::string>* pieces) const {
+  RET_CHECK_STATUS_STL(pieces);
+  std::string normalized;
+  if (!input.empty()) {
+    ABSL_RETURN_IF_ERROR(Normalize(input, &normalized));
+  }
+  std::vector<int> ids;
+  std::vector<std::string_view> piece_views;
+  ABSL_RETURN_IF_ERROR(
+      SampleNormalizedInternal(normalized, alpha, &ids, &piece_views));
+  PopulatePieceStrings(ids, piece_views, pieces);
+  return ApplyExtraOptions(encode_extra_options_, pieces);
+}
+
+absl::Status SentencePieceProcessor::SampleEncode(absl::string_view input,
+                                                  int /*nbest_size*/,
+                                                  float alpha,
+                                                  std::vector<int>* ids) const {
+  RET_CHECK_STATUS_STL(ids);
+  std::string normalized;
+  if (!input.empty()) {
+    ABSL_RETURN_IF_ERROR(Normalize(input, &normalized));
+  }
+  ABSL_RETURN_IF_ERROR(SampleNormalizedInternal(normalized, alpha, ids));
   return ApplyExtraOptions(encode_extra_options_, ids);
 }
 
@@ -483,27 +471,22 @@ absl::Status SentencePieceProcessor::PopulateSentencePieceText(
       while (run_end < ids.size() && IsByteId(*lite_processor_, ids[run_end])) {
         ++run_end;
       }
-      size_t norm_pos = 0;
-      bool found_non_empty = false;
+      const char* run_ptr = w.data();
       for (size_t k = i; k < run_end; ++k) {
         if (!pieces[k].empty()) {
-          RET_CHECK_GE(pieces[k].data(), normalized.data());
-          norm_pos = static_cast<size_t>(pieces[k].data() - normalized.data());
-          found_non_empty = true;
+          run_ptr = pieces[k].data();
           break;
         }
       }
-      if (!found_non_empty) {
-        RET_CHECK_GE(w.data(), normalized.data());
-        norm_pos = static_cast<size_t>(w.data() - normalized.data());
-      }
+      RET_CHECK_GE(run_ptr, normalized.data());
+      size_t norm_pos = static_cast<size_t>(run_ptr - normalized.data());
 
       size_t k = i;
       while (k < run_end) {
+        RET_CHECK_LT(norm_pos, normalized.size());
         const size_t remaining = run_end - k;
         const size_t char_len = std::min<size_t>(
-            remaining, std::max<size_t>(1, string_util::OneCharLen(
-                                               normalized.data() + norm_pos)));
+            remaining, string_util::OneCharLen(normalized.data() + norm_pos));
         RET_CHECK_LT(norm_pos, norm_to_orig.size());
         RET_CHECK_LT(norm_pos + char_len, norm_to_orig.size());
         const size_t char_orig_begin = norm_to_orig[norm_pos];
@@ -550,19 +533,12 @@ absl::Status SentencePieceProcessor::PopulateSentencePieceText(
 
     auto* sp = spt->add_pieces();
     sp->set_id(id);
-
-    if (IsControlId(*lite_processor_, id)) {
-      sp->set_piece(w.data(), w.size());
-      sp->set_begin(orig_begin);
-      sp->set_end(orig_begin);
-    } else {
-      sp->set_piece(w.data(), w.size());
-      const auto surface =
-          absl::ClippedSubstr(input, orig_begin, orig_end - orig_begin);
-      sp->set_surface(surface.data(), surface.size());
-      sp->set_begin(orig_begin);
-      sp->set_end(orig_end);
-    }
+    sp->set_piece(w.data(), w.size());
+    const auto surface =
+        absl::ClippedSubstr(input, orig_begin, orig_end - orig_begin);
+    sp->set_surface(surface.data(), surface.size());
+    sp->set_begin(orig_begin);
+    sp->set_end(orig_end);
   }
 
   spt->set_text(input.data(), input.size());
@@ -585,11 +561,17 @@ absl::Status SentencePieceProcessor::Encode(absl::string_view input,
                                    spt);
 }
 
+absl::Status SentencePieceProcessor::NBestEncode(
+    absl::string_view input, int nbest_size,
+    NBestSentencePieceText* nbest_spt) const {
+  return NBestEncodeInternal(input, nbest_size, nbest_spt);
+}
+
 // Deprecated: `NBestEncode` (supported for Unigram models only) returns the
 // exact 1-best Viterbi segmentation followed by deduplicated approximate
 // candidates sampled via `SentencePieceLiteProcessor::SampleNormalized` with a
 // fixed-seed 64-bit LCG, sorted in non-increasing model score order.
-absl::Status SentencePieceProcessor::NBestEncode(
+absl::Status SentencePieceProcessor::NBestEncodeInternal(
     absl::string_view input, int nbest_size,
     NBestSentencePieceText* nbest_spt) const {
   RET_CHECK_STATUS_PROTO(nbest_spt);
@@ -628,11 +610,10 @@ absl::Status SentencePieceProcessor::NBestEncode(
       } else if (IsUnknownId(*lite_processor_, id)) {
         const std::string_view span = pieces[i];
         size_t pos = 0;
-        do {
+        while (pos < span.size()) {
           total += unk_score;
-          pos +=
-              std::max<size_t>(1, string_util::OneCharLen(span.data() + pos));
-        } while (pos < span.size());
+          pos += string_util::OneCharLen(span.data() + pos);
+        }
       } else if (lite_processor_->piece_type(id) ==
                  ModelProto::SentencePiece::USER_DEFINED) {
         total += GetUserDefinedScore(static_cast<int>(pieces[i].size()));
@@ -719,28 +700,14 @@ absl::Status SentencePieceProcessor::SampleEncode(
     SentencePieceText* spt) const {
   RET_CHECK_STATUS_PROTO(spt);
 
-  RET_CHECK(std::isfinite(alpha));
-  RET_CHECK_GE(alpha, 0.0);
-
-  RET_CHECK(model_type_ == TrainerSpec::UNIGRAM ||
-            model_type_ == TrainerSpec::BPE)
-      << "SampleEncode is not available for the current model.";
-
   std::string normalized;
   std::vector<size_t> norm_to_orig;
   ABSL_RETURN_IF_ERROR(Normalize(input, &normalized, &norm_to_orig));
 
-  auto* mt = random::GetRandomGenerator();
-  auto uniform_sampler = [mt]() -> float {
-    return absl::Uniform<float>(*mt, 0.0f, 1.0f);
-  };
-
   std::vector<int> ids;
   std::vector<std::string_view> pieces;
-  const auto code = lite_processor_->SampleNormalized(
-      normalized, alpha, uniform_sampler, &ids, &pieces);
-  ABSL_RETURN_IF_ERROR(ToAbslStatus(code, "SampleNormalized failed."));
-
+  ABSL_RETURN_IF_ERROR(
+      SampleNormalizedInternal(normalized, alpha, &ids, &pieces));
   return PopulateSentencePieceText(input, normalized, norm_to_orig, ids, pieces,
                                    spt);
 }
@@ -750,16 +717,11 @@ absl::Status SentencePieceProcessor::Decode(
   return DecodePiecesInternal(pieces, /*detokenized=*/nullptr, spt);
 }
 
-// `DecodePiecesInternal` implements full SentencePiece detokenization rather
-// than delegating to `SentencePieceLiteProcessor::DecodeIds`, because the full
-// `SentencePieceProcessor` API requires:
-// 1. Applying `decode_extra_options_` (e.g. `REVERSE`, `BOS`, `EOS`).
-// 2. Reconstructing per-piece `surface` strings and `[begin, end)` byte
-//    offsets in `SentencePieceText`.
-// 3. Preserving arbitrary out-of-vocabulary string pieces passed to
-//    `Decode(Span<string_view>)` as literal text (whereas `<unk>` maps to
-//    `unk_surface_`), and grouping consecutive `<0xXX>` byte pieces into valid
-//    UTF-8 characters (or `U+FFFD` replacement characters).
+// `DecodePiecesInternal` implements piece-string detokenization directly rather
+// than delegating to `SentencePieceLiteProcessor::Decode`, because string
+// pieces passed to `Decode(Span<string_view>)` may include out-of-vocabulary
+// pieces that must be preserved verbatim (whereas `<unk>` maps to
+// `unk_surface`), and `SentencePieceText` requires per-piece surface offsets.
 absl::Status SentencePieceProcessor::DecodePiecesInternal(
     absl::Span<const absl::string_view> pieces, std::string* detokenized,
     SentencePieceText* spt) const {
@@ -773,6 +735,9 @@ absl::Status SentencePieceProcessor::DecodePiecesInternal(
     }
   }
 
+  const absl::string_view unk_surface =
+      model_proto_manager_->trainer_spec().unk_surface();
+
   // Appends decoded piece to `text` and returns a boolean indicating if the
   // function has consumed a bos whitespace token (a piece starting with a
   // kSpaceSymbol). This is used to strip only the first whitespace token from
@@ -783,7 +748,7 @@ absl::Status SentencePieceProcessor::DecodePiecesInternal(
       return false;                           // invisible symbol.
     } else if (id == -1 || IsUnknownId(*lite_processor_, id)) {
       if (id >= 0 && lite_processor_->IdToPiece(id) == piece) {  // <unk>
-        text->append(unk_surface_.data(), unk_surface_.size());
+        text->append(unk_surface.data(), unk_surface.size());
       } else {  // return piece when piece is not <unk>.
         text->append(piece.data(), piece.size());
       }
@@ -842,7 +807,7 @@ absl::Status SentencePieceProcessor::DecodePiecesInternal(
                           : lite_processor_->PieceToId(active_pieces[index]);
   };
 
-  detokenized->reserve(detokenized->size() + num_tokens);
+  detokenized->reserve(num_tokens);
   auto SetSurface = [&](int index, absl::string_view surface) {
     if (spt != nullptr) {
       auto* sp = spt->mutable_pieces(index);
@@ -938,13 +903,18 @@ absl::Status SentencePieceProcessor::DecodePiecesInternal(
 
 absl::Status SentencePieceProcessor::Decode(absl::Span<const int> ids,
                                             SentencePieceText* spt) const {
-  RET_CHECK_STATUS_PROTO(spt);
-  const int num_pieces = static_cast<int>(lite_processor_->vocab_size());
-  for (const int id : ids) {
-    if (id < 0 || id >= num_pieces) {
-      return absl::Status(absl::StatusCode::kOutOfRange,
-                          absl::StrCat("Invalid id: ", id));
-    }
+  return DecodeIdsInternal(ids, /*detokenized=*/nullptr, spt);
+}
+
+absl::Status SentencePieceProcessor::DecodeIdsInternal(
+    absl::Span<const int> ids, std::string* detokenized,
+    SentencePieceText* spt) const {
+  if (spt != nullptr) {
+    RET_CHECK_STATUS_PROTO(spt);
+    detokenized = spt->mutable_text();
+  } else {
+    RET_CHECK_STATUS_STL(detokenized);
+    if (ids.empty()) return absl::OkStatus();
   }
 
   absl::Span<const int> active_ids = ids;
@@ -957,23 +927,33 @@ absl::Status SentencePieceProcessor::Decode(absl::Span<const int> ids,
 
   std::vector<std::string_view> surfaces;
   const auto code = lite_processor_->Decode(
-      lite::Span<const int>(active_ids.data(), active_ids.size()),
-      spt->mutable_text(), &surfaces);
+      lite::Span<const int>(active_ids.data(), active_ids.size()), detokenized,
+      spt != nullptr ? &surfaces : nullptr);
+  if (code == lite::StatusCode::kOutOfRange) {
+    const int num_pieces = static_cast<int>(lite_processor_->vocab_size());
+    for (const int id : ids) {
+      if (id < 0 || id >= num_pieces) {
+        return absl::OutOfRangeError(absl::StrCat("Invalid id: ", id));
+      }
+    }
+  }
   ABSL_RETURN_IF_ERROR(ToAbslStatus(code, "Decode failed."));
 
-  const char* text_base = spt->text().data();
-  spt->mutable_pieces()->Reserve(active_ids.size());
-  for (size_t i = 0; i < active_ids.size(); ++i) {
-    auto* sp = spt->add_pieces();
-    const int id = active_ids[i];
-    const absl::string_view piece = lite_processor_->IdToPiece(id);
-    const std::string_view surface = surfaces[i];
-    const size_t begin = static_cast<size_t>(surface.data() - text_base);
-    sp->set_piece(piece.data(), piece.size());
-    sp->set_id(id);
-    sp->set_surface(surface.data(), surface.size());
-    sp->set_begin(begin);
-    sp->set_end(begin + surface.size());
+  if (spt != nullptr) {
+    const char* text_base = detokenized->data();
+    spt->mutable_pieces()->Reserve(active_ids.size());
+    for (size_t i = 0; i < active_ids.size(); ++i) {
+      auto* sp = spt->add_pieces();
+      const int id = active_ids[i];
+      const absl::string_view piece = lite_processor_->IdToPiece(id);
+      const std::string_view surface = surfaces[i];
+      const size_t begin = static_cast<size_t>(surface.data() - text_base);
+      sp->set_piece(piece.data(), piece.size());
+      sp->set_id(id);
+      sp->set_surface(surface.data(), surface.size());
+      sp->set_begin(begin);
+      sp->set_end(begin + surface.size());
+    }
   }
   return absl::OkStatus();
 }
@@ -982,13 +962,6 @@ absl::Status SentencePieceProcessor::ParallelEncodeInternal(
     absl::string_view input, size_t chunk_len, ThreadPool& thread_pool,
     std::vector<std::string>* pieces, std::vector<int>* ids,
     SentencePieceText* spt) const {
-  ABSL_RETURN_IF_ERROR(status());
-  if (pieces != nullptr) pieces->clear();
-  if (ids != nullptr) ids->clear();
-  if (spt != nullptr) spt->Clear();
-
-  chunk_len = std::max<size_t>(1, chunk_len);
-
   std::string normalized;
   std::vector<size_t> norm_to_orig;
   ABSL_RETURN_IF_ERROR(
@@ -1061,7 +1034,7 @@ absl::Status SentencePieceProcessor::ParallelEncodeInternal(
       for (size_t j = 0; j < c_ids.size(); ++j) {
         const int id = c_ids[j];
         const bool is_unk = IsUnknownId(*lite_processor_, id);
-        if (!byte_fallback_ && is_unk && !merged_ids.empty() &&
+        if (byte0_id_ < 0 && is_unk && !merged_ids.empty() &&
             IsUnknownId(*lite_processor_, merged_ids.back())) {
           if (need_piece_views) {
             auto& back = merged_pieces.back();
@@ -1131,10 +1104,7 @@ absl::Status SentencePieceProcessor::ParallelEncode(
 
 absl::Status SentencePieceProcessor::Normalize(absl::string_view input,
                                                std::string* normalized) const {
-  ABSL_RETURN_IF_ERROR(status());
-  RET_CHECK(normalized != nullptr);
-  return ToAbslStatus(lite_processor_->Normalize(input, normalized, nullptr),
-                      "Normalize failed.");
+  return Normalize(input, normalized, /*norm_to_orig=*/nullptr);
 }
 
 absl::Status SentencePieceProcessor::Normalize(
@@ -1186,23 +1156,22 @@ float SentencePieceProcessor::GetScore(int id) const {
 
 bool SentencePieceProcessor::IsControl(int id) const {
   RET_CHECK_OR_RETURN_DEFAULT(false);
-  return lite_processor_->piece_type(id) == ModelProto::SentencePiece::CONTROL;
+  return IsControlId(*lite_processor_, id);
 }
 
 bool SentencePieceProcessor::IsUnknown(int id) const {
   RET_CHECK_OR_RETURN_DEFAULT(false);
-  return id == lite_processor_->unk_id() ||
-         lite_processor_->piece_type(id) == ModelProto::SentencePiece::UNKNOWN;
+  return IsUnknownId(*lite_processor_, id);
 }
 
 bool SentencePieceProcessor::IsUnused(int id) const {
   RET_CHECK_OR_RETURN_DEFAULT(false);
-  return lite_processor_->piece_type(id) == ModelProto::SentencePiece::UNUSED;
+  return IsUnusedId(*lite_processor_, id);
 }
 
 bool SentencePieceProcessor::IsByte(int id) const {
   RET_CHECK_OR_RETURN_DEFAULT(false);
-  return lite_processor_->piece_type(id) == ModelProto::SentencePiece::BYTE;
+  return IsByteId(*lite_processor_, id);
 }
 
 int SentencePieceProcessor::unk_id() const {
@@ -1243,10 +1212,11 @@ absl::Status SentencePieceProcessor::ApplyExtraOptions(
         break;
       case EOS:
         if (const int id = eos_id(); id != -1) {
+          const absl::string_view eos_piece = lite_processor_->IdToPiece(id);
           if constexpr (std::is_same_v<T, SentencePieceText>) {
             auto* piece = output->add_pieces();
             piece->set_id(id);
-            piece->set_piece(eos_piece_.data(), eos_piece_.size());
+            piece->set_piece(eos_piece.data(), eos_piece.size());
             piece->set_begin(output->text().size());
             piece->set_end(output->text().size());
           } else {
@@ -1254,13 +1224,14 @@ absl::Status SentencePieceProcessor::ApplyExtraOptions(
             if constexpr (std::is_same_v<V, int>) {
               output->emplace_back(id);
             } else {
-              output->emplace_back(eos_piece_);
+              output->emplace_back(eos_piece);
             }
           }
         }
         break;
       case BOS:
         if (const int id = bos_id(); id != -1) {
+          const absl::string_view bos_piece = lite_processor_->IdToPiece(id);
           if constexpr (std::is_same_v<T, SentencePieceText>) {
             auto* array = output->mutable_pieces();
             array->Add();
@@ -1269,7 +1240,7 @@ absl::Status SentencePieceProcessor::ApplyExtraOptions(
             }
             auto* piece = array->Mutable(0);
             piece->set_id(id);
-            piece->set_piece(bos_piece_.data(), bos_piece_.size());
+            piece->set_piece(bos_piece.data(), bos_piece.size());
             piece->set_begin(0);
             piece->set_end(0);
           } else {
@@ -1277,7 +1248,7 @@ absl::Status SentencePieceProcessor::ApplyExtraOptions(
             if constexpr (std::is_same_v<V, int>) {
               output->emplace(output->begin(), id);
             } else {
-              output->emplace(output->begin(), bos_piece_);
+              output->emplace(output->begin(), bos_piece);
             }
           }
         }
@@ -1287,7 +1258,9 @@ absl::Status SentencePieceProcessor::ApplyExtraOptions(
           for (int i = 0; i < output->pieces_size(); ++i) {
             auto* piece = output->mutable_pieces(i);
             if (IsUnknownId(*lite_processor_, piece->id())) {
-              piece->set_piece(unk_piece_.data(), unk_piece_.size());
+              const absl::string_view unk_piece =
+                  lite_processor_->IdToPiece(piece->id());
+              piece->set_piece(unk_piece.data(), unk_piece.size());
             }
           }
         }
@@ -1314,31 +1287,34 @@ bool SentencePieceProcessor::HasUnkPieceOption() const {
 absl::Status SentencePieceProcessor::ParseExtraOptions(
     absl::string_view extra_option,
     std::vector<SentencePieceProcessor::ExtraOption>* extra_options) const {
-  extra_options->clear();
-  if (extra_option.empty()) return absl::OkStatus();
+  if (extra_option.empty()) {
+    extra_options->clear();
+    return absl::OkStatus();
+  }
 
   ABSL_RETURN_IF_ERROR(status());
 
+  const auto& ts = model_proto_manager_->trainer_spec();
+  std::vector<ExtraOption> parsed;
   for (const auto& s : absl::StrSplit(extra_option, ':')) {
-    ExtraOption opt;
     if (s == "bos") {
       RET_CHECK(bos_id() != -1)
-          << "id for `" << bos_piece_ << "` is not defined.";
-      opt = BOS;
+          << "id for `" << ts.bos_piece() << "` is not defined.";
+      parsed.push_back(BOS);
     } else if (s == "eos") {
       RET_CHECK(eos_id() != -1)
-          << "id for `" << eos_piece_ << "` is not defined.";
-      opt = EOS;
+          << "id for `" << ts.eos_piece() << "` is not defined.";
+      parsed.push_back(EOS);
     } else if (s == "reverse") {
-      opt = REVERSE;
+      parsed.push_back(REVERSE);
     } else if (s == "unk" || s == "unk_piece") {
-      opt = UNK_PIECE;
+      parsed.push_back(UNK_PIECE);
     } else {
       return absl::InternalError(
           absl::StrCat("option \"", s, "\" is not available."));
     }
-    extra_options->push_back(opt);
   }
+  *extra_options = std::move(parsed);
   return absl::OkStatus();
 }
 

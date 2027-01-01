@@ -102,7 +102,6 @@ class ModelProtoManager {
 
  private:
   static absl::Status ValidateModel(ModelProto* model_proto, int* unk_id);
-  static void MaybeRewriteModelProto(ModelProto* model_proto, int unk_id);
   void PopulateMinScore();
   void PopulatePrecompiledCharsmapFromFlatbuffer(absl::string_view fb_bytes);
   void PopulateMetadataFromFlatbuffer(absl::string_view fb_bytes);
@@ -112,6 +111,7 @@ class ModelProtoManager {
   std::unique_ptr<lite::SentencePieceLiteProcessor> lite_processor_;
   TrainerSpec trainer_spec_;
   NormalizerSpec normalizer_spec_;
+  std::string unknown_fields_;
   absl::string_view flatbuffer_view_;
   absl::string_view precompiled_charsmap_;
   std::string big_endian_charsmap_;

@@ -6,7 +6,7 @@ SentencePiece Lite Runtime is a compact (~50 KB binary size, < 2k LOC), zero-dep
 
 By accessing memory-mapped FlatBuffers structures directly, the runtime achieves zero-copy startup, faster throughput, and reduced heap memory allocations compared to the original SentencePiece library.
 
-While currently implemented as a standalone C++ library, we plan to adopt it as the core runtime engine for SentencePiece.
+It is usable both as a standalone lightweight C++ library and as the core runtime engine backing `SentencePieceProcessor` in SentencePiece 0.3.0+.
 
 ## 2. Core Design Principles & Constraints
 

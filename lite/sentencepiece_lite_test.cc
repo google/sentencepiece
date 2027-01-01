@@ -2394,11 +2394,7 @@ TEST(SentencePieceLiteTest, DecodeWithAndWithoutNonLeadingSpaceSymbols) {
 // Regression test: an <unk> piece that emits an empty unk_surface must not
 // clear the BOS whitespace state, so the dummy prefix of the following piece
 // is still stripped (matching SentencePieceProcessor::Decode(pieces)).
-//
-// TODO(taku): Disabled. ToFlatbuffer() does not write an explicitly empty
-// unk_surface, so the lite engine falls back to the default " \xE2\x81\x87 ".
-// Enable this test once the conversion preserves the empty unk_surface.
-TEST(SentencePieceLiteTest, DISABLED_DecodeLeadingUnkWithEmptySurface) {
+TEST(SentencePieceLiteTest, DecodeLeadingUnkWithEmptySurface) {
   ::sentencepiece::ModelProto proto = MinimalUnigramProto();
   proto.mutable_trainer_spec()->set_unk_surface("");
   for (const char* piece : {"▁hello", "▁world"}) {

@@ -22,8 +22,10 @@
 
 #include "absl/strings/string_view.h"
 #include "builder.h"
+#include "flatbuffers/flatbuffers.h"
 #include "gtest/gtest.h"
 #include "sentencepiece_lite.h"
+#include "sentencepiece_lite_generated.h"
 #include "sentencepiece_model.pb.h"
 #include "sentencepiece_model_converters.h"
 
@@ -365,6 +367,89 @@ TEST(ModelProtoManagerTest, PreservesNonZeroUnkIdWhenTrainerSpecOmitted) {
   EXPECT_EQ(2, m.trainer_spec().unk_id());
   EXPECT_FALSE(m.model_proto().has_trainer_spec());
   EXPECT_EQ(expected_wire, m.serialized_model_proto());
+}
+
+TEST(ModelProtoManagerTest, RoundTripAndEdgeCasesTest) {
+  // 1. Identity normalizer (empty precompiled_charsmap) + unknown_fields
+  // (proto2 extension) + custom [UNK] when trainer_spec.unk_piece is unset.
+  {
+    ModelProto proto;
+    proto.mutable_trainer_spec()->set_model_type(TrainerSpec::UNIGRAM);
+    proto.mutable_trainer_spec()->set_unk_surface("");
+    proto.mutable_normalizer_spec()->set_name("identity");
+    proto.mutable_normalizer_spec()->set_precompiled_charsmap("");
+    auto* unk = proto.add_pieces();
+    unk->set_piece("[UNK]");
+    unk->set_type(ModelProto::SentencePiece::UNKNOWN);
+    auto* a = proto.add_pieces();
+    a->set_piece("a");
+    a->set_score(-1.0f);
+    // Append a valid varint unknown field (field number 200, wire type 0,
+    // value 42): tag = (200 << 3) | 0 = 1600 -> 0xC0 0x0C, value = 0x2A.
+    proto.mutable_unknown_fields()->assign("\xC0\x0C\x2A", 3);
+
+    ModelProtoManager m;
+    ASSERT_TRUE(m.Load(std::make_unique<ModelProto>(proto)).ok());
+    EXPECT_EQ(m.model_proto().normalizer_spec().precompiled_charsmap(), "");
+    EXPECT_EQ(m.model_proto().unknown_fields(), proto.unknown_fields());
+    EXPECT_TRUE(m.model_proto().trainer_spec().has_unk_surface());
+    EXPECT_EQ(m.model_proto().trainer_spec().unk_surface(), "");
+
+    // Self-reload via serialized_flatbuffer() must not read freed memory and
+    // must preserve explicit empty unk_surface="".
+    ASSERT_TRUE(m.LoadFromSerializedFlatbuffer(m.serialized_flatbuffer()).ok());
+    EXPECT_EQ(m.lite_processor()->IdToPiece(0), "[UNK]");
+    EXPECT_TRUE(m.model_proto().trainer_spec().has_unk_surface());
+    EXPECT_EQ(m.model_proto().trainer_spec().unk_surface(), "");
+
+    // Misaligned view falls back to owned copy.
+    std::string padded = "_" + std::string(m.serialized_flatbuffer());
+    ModelProtoManager unaligned;
+    ASSERT_TRUE(
+        unaligned.LoadFromFlatbufferView(absl::string_view(padded).substr(1))
+            .ok());
+    EXPECT_EQ(unaligned.lite_processor()->IdToPiece(0), "[UNK]");
+  }
+
+  // 2. FlatBuffer built with skip_char_bigrams=true loads cleanly.
+  {
+    ModelProto proto = MakeBaseModelProto(TrainerSpec::UNIGRAM);
+    auto fb_or = lite::ToFlatbuffer(proto, {.skip_char_bigrams = true});
+    ASSERT_TRUE(fb_or.ok()) << fb_or.status();
+    ModelProtoManager m;
+    ASSERT_TRUE(m.LoadFromSerializedFlatbuffer(*fb_or).ok());
+    EXPECT_EQ(m.lite_processor()->vocab_size(),
+              static_cast<size_t>(proto.pieces_size()));
+  }
+
+  // 3. Reject unsupported FlatBuffer model_type (MAXMATCH) and invalid
+  // PieceType.
+  {
+    ModelProto proto = MakeBaseModelProto(TrainerSpec::UNIGRAM);
+    auto fb_or = lite::ToFlatbuffer(proto, {.skip_char_bigrams = false});
+    ASSERT_TRUE(fb_or.ok());
+
+    auto repack = [&](auto mutate_fn) {
+      std::unique_ptr<lite::ModelProtoT> unpacked(
+          lite::UnPackModelProto(fb_or->data()));
+      mutate_fn(unpacked.get());
+      flatbuffers::FlatBufferBuilder fbb;
+      fbb.Finish(lite::ModelProto::Pack(fbb, unpacked.get()));
+      return std::string(reinterpret_cast<const char*>(fbb.GetBufferPointer()),
+                         fbb.GetSize());
+    };
+
+    const std::string maxmatch_fb = repack(
+        [](lite::ModelProtoT* t) { t->model_type = lite::ModelType_MAXMATCH; });
+    ModelProtoManager m;
+    EXPECT_FALSE(m.LoadFromSerializedFlatbuffer(maxmatch_fb).ok());
+
+    const std::string bad_type_fb = repack([](lite::ModelProtoT* t) {
+      ASSERT_FALSE(t->types.empty());
+      t->types[0] = static_cast<lite::PieceType>(99);
+    });
+    EXPECT_FALSE(m.LoadFromSerializedFlatbuffer(bad_type_fb).ok());
+  }
 }
 
 }  // namespace

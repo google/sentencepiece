@@ -14,14 +14,16 @@
 
 #include "normalizer.h"
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "absl/base/internal/endian.h"
+#include "absl/numeric/bits.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/strings/string_view.h"
@@ -63,7 +65,7 @@ void Normalizer::Init(const NormalizerSpec& spec,
   trainer_spec->set_pad_id(-1);
   trainer_spec->set_treat_whitespace_as_suffix(treat_whitespace_as_suffix);
 
-  auto fb_or = lite::ToFlatbuffer(dummy_proto);
+  auto fb_or = lite::ToFlatbuffer(dummy_proto, {.skip_char_bigrams = true});
   if (!fb_or.ok()) {
     status_ = fb_or.status();
     return;
@@ -114,10 +116,14 @@ std::string Normalizer::EncodePrecompiledCharsMap(
   blob.append(string_util::EncodePOD<uint32_t>(trie_blob.size()));
   blob.append(trie_blob.data(), trie_blob.size());
 
-  if constexpr (absl::endian::native == absl::endian::big) {
-    uint32_t* data = reinterpret_cast<uint32_t*>(blob.data());
-    for (int i = 0; i < blob.size() / 4; ++i)
-      data[i] = absl::gbswap_32(data[i]);
+  if constexpr (std::endian::native == std::endian::big) {
+    for (size_t i = 0; i + sizeof(uint32_t) <= blob.size();
+         i += sizeof(uint32_t)) {
+      uint32_t word = 0;
+      std::memcpy(&word, blob.data() + i, sizeof(uint32_t));
+      word = absl::byteswap(word);
+      std::memcpy(blob.data() + i, &word, sizeof(uint32_t));
+    }
   }
 
   blob.append(normalized.data(), normalized.size());
@@ -137,8 +143,8 @@ absl::Status Normalizer::DecodePrecompiledCharsMap(
     return absl::InternalError("Blob for normalization rule is broken.");
   }
 
-  if constexpr (absl::endian::native == absl::endian::big) {
-    trie_blob_size = absl::gbswap_32(trie_blob_size);
+  if constexpr (std::endian::native == std::endian::big) {
+    trie_blob_size = absl::byteswap(trie_blob_size);
   }
 
   if (trie_blob_size >= blob.size() - sizeof(trie_blob_size)) {
@@ -152,13 +158,16 @@ absl::Status Normalizer::DecodePrecompiledCharsMap(
 
   blob.remove_prefix(sizeof(trie_blob_size));
 
-  if constexpr (absl::endian::native == absl::endian::big) {
+  if constexpr (std::endian::native == std::endian::big) {
     RET_CHECK(buffer);
     buffer->assign(blob.data(), trie_blob_size);
-    uint32_t* data =
-        reinterpret_cast<uint32_t*>(const_cast<char*>(buffer->data()));
-    for (int i = 0; i < buffer->size() / 4; ++i)
-      data[i] = absl::gbswap_32(data[i]);
+    for (size_t i = 0; i + sizeof(uint32_t) <= buffer->size();
+         i += sizeof(uint32_t)) {
+      uint32_t word = 0;
+      std::memcpy(&word, buffer->data() + i, sizeof(uint32_t));
+      word = absl::byteswap(word);
+      std::memcpy(buffer->data() + i, &word, sizeof(uint32_t));
+    }
     *trie_blob = absl::string_view(buffer->data(), trie_blob_size);
   } else {
     *trie_blob = absl::string_view(blob.data(), trie_blob_size);

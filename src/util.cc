@@ -15,12 +15,11 @@
 #include "util.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <limits>
 #include <memory>
 #include <queue>
 #include <string>
@@ -28,16 +27,10 @@
 #include <utility>
 #include <vector>
 
-#include "absl/base/internal/endian.h"
-#include "absl/base/no_destructor.h"
-#include "absl/container/flat_hash_map.h"
-#include "absl/log/check.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/log/globals.h"
 #include "absl/random/random.h"
 #include "absl/status/status.h"
-#include "absl/strings/str_cat.h"
-#include "absl/strings/str_format.h"
-#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/blocking_counter.h"
 #include "absl/synchronization/mutex.h"
@@ -347,7 +340,9 @@ absl::Status RunBatch(size_t total_tasks,
 
           // Keep the first error encountered.
           absl::MutexLock lock(&status_mutex);
-          batch_status = std::move(status);
+          if (batch_status.ok()) {
+            batch_status = std::move(status);
+          }
         }
       }
 
@@ -430,31 +425,36 @@ std::vector<absl::string_view> SplitIntoWords(absl::string_view text,
 }
 
 absl::string_view ByteToPiece(unsigned char c) {
-  static const absl::NoDestructor<std::vector<std::string>> kBytePieces([] {
-    std::vector<std::string> v(256);
+  static constexpr auto kBytePieces = []() {
+    constexpr char kHex[] = "0123456789ABCDEF";
+    std::array<char, 256 * 6> table{};
     for (int i = 0; i < 256; ++i) {
-      v[i] = absl::StrFormat("<0x%02X>", i);
+      const size_t base = static_cast<size_t>(i) * 6;
+      table[base + 0] = '<';
+      table[base + 1] = '0';
+      table[base + 2] = 'x';
+      table[base + 3] = kHex[i >> 4];
+      table[base + 4] = kHex[i & 0x0F];
+      table[base + 5] = '>';
     }
-    return v;
-  }());
-  return (*kBytePieces)[c];
+    return table;
+  }();
+  return absl::string_view(&kBytePieces[static_cast<size_t>(c) * 6], 6);
 }
 
 int PieceToByte(absl::string_view piece) {
-  using PieceToByteMap = absl::flat_hash_map<absl::string_view, unsigned char>;
-  static const absl::NoDestructor<PieceToByteMap> kMap([] {
-    PieceToByteMap m;
-    for (int i = 0; i < 256; ++i) {
-      m[ByteToPiece(i)] = i;
-    }
-    return m;
-  }());
-
-  if (const auto it = kMap->find(piece); it != kMap->end()) {
-    return it->second;
+  if (piece.size() != 6 || piece[0] != '<' || piece[1] != '0' ||
+      piece[2] != 'x' || piece[5] != '>') {
+    return -1;
   }
-
-  return -1;
+  auto hex_val = [](char ch) -> int {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+  };
+  const int hi = hex_val(piece[3]);
+  const int lo = hex_val(piece[4]);
+  return (hi >= 0 && lo >= 0) ? ((hi << 4) | lo) : -1;
 }
 
 }  // namespace sentencepiece

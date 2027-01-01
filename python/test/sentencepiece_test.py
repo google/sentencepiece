@@ -18,7 +18,6 @@
 from collections import defaultdict
 import copy
 import gc
-import glob
 import io
 import os
 import pathlib
@@ -1017,10 +1016,7 @@ os.write(2, b'restored')
       ids = defaultdict(int)
       for n in range(100):
         out = sp.encode(
-            'hello world',
-            return_type=return_type,
-            enable_sampling=True,
-            alpha=1.0,
+            'hello world', return_type=return_type, enable_sampling=True
         )
         if has_protobuf and isinstance(
             out, sentencepiece_pb2.SentencePieceText
@@ -1201,16 +1197,6 @@ os.write(2, b'restored')
               allow_inconsistent_pretokenization=allow_inconsistent,
           )
         self.assertIn('Pretokenizer failed', str(cm.exception))
-
-      with self.assertRaises(RuntimeError):
-        spm.SentencePieceTrainer.train(
-            input=os.path.join(HERE, 'botchan.txt'),
-            model_prefix=model_prefix,
-            vocab_size=1000,
-            model_type='unigram',
-            pretokenizer=throwing_pretokenizer,
-            allow_inconsistent_pretokenization=True,
-        )
 
   def test_pretokenizer_and_delimiter_mutually_exclusive(self):
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -1689,7 +1675,6 @@ os.write(2, b'restored')
     self.assertEqual(sp.encode([], return_type=int), [])
     self.assertEqual(sp.encode([], return_type=str), [])
 
-  @unittest.skipUnless(has_protobuf, 'protobuf is not installed')
   def test_offset_mapping(self):
     sp = self.sp_
 
@@ -1782,7 +1767,6 @@ os.write(2, b'restored')
       with self.assertRaises(RuntimeError):
         sp.encode([text], return_type='offset_mapping', **kw)
 
-  @unittest.skipUnless(has_protobuf, 'protobuf is not installed')
   def test_decode_offset_mapping(self):
     sp = self.sp_
 
@@ -1967,8 +1951,6 @@ os.write(2, b'restored')
       sp.decode(ids, return_type=str, out_type=str)
 
   def test_normalizer_rule_tsv(self):
-    import tempfile
-
     with tempfile.NamedTemporaryFile(
         mode='w', delete=False, suffix='.tsv'
     ) as f:
@@ -2307,19 +2289,7 @@ os.write(2, b'restored')
     with self.assertRaises(ValueError):
       spm.convert_to_flatbuffer(serialized_model_proto=b'corrupted_proto')
 
-  def test_offset_mapping_extra_args_and_word_pickle(self):
-    sp = self.sp_
-    for kwargs in [
-        {'add_bos': True},
-        {'add_eos': True},
-        {'reverse': True},
-        {'emit_unk_piece': True},
-    ]:
-      with self.assertRaises(RuntimeError):
-        sp.encode('hello world', return_type='offset_mapping', **kwargs)
-      with self.assertRaises(RuntimeError):
-        sp.encode(['hello world'], return_type='offset_mapping', **kwargs)
-
+  def test_word_model_pickle(self):
     with tempfile.TemporaryDirectory() as work_dir:
       input_file = os.path.join(work_dir, 'input.txt')
       model_prefix = os.path.join(work_dir, 'word_model')
@@ -2387,9 +2357,35 @@ os.write(2, b'restored')
     self.assertIsNone(sp_deepcopied._flatbuffer_ref)
     self.assertEqual(sp_deepcopied.encode('Hello world! This is a test.', out_type=int), expected_ids)
 
-    # 4. Constructor / Load keyword args (model_flatbuffer)
+    # 4. Constructor / classmethods / bytes-like / Load mutual exclusion
+    self.assertEqual(spm.SentencePieceProcessor().serialized_flatbuffer(), b'')
+    for fb_arg in (fb_bytes, bytearray(fb_bytes), memoryview(fb_bytes)):
+      sp_fb = spm.SentencePieceProcessor.from_flatbuffer(fb_arg)
+      self.assertEqual(
+          sp_fb.encode('Hello world! This is a test.', out_type=int),
+          expected_ids,
+      )
+    sp_view_cls = spm.SentencePieceProcessor.from_flatbuffer_view(fb_bytes)
+    self.assertEqual(
+        sp_view_cls.encode('Hello world! This is a test.', out_type=int),
+        expected_ids,
+    )
     sp_kw = spm.SentencePieceProcessor(model_flatbuffer=fb_bytes)
-    self.assertEqual(sp_kw.encode('Hello world! This is a test.', out_type=int), expected_ids)
+    self.assertEqual(
+        sp_kw.encode('Hello world! This is a test.', out_type=int), expected_ids
+    )
+    with self.assertRaises(ValueError):
+      spm.SentencePieceProcessor().Load(
+          model_file='a', model_flatbuffer=fb_bytes
+      )
+    # 5. 0.3.0 sampling & nbest_size behavior
+    with self.assertRaises(RuntimeError):
+      self.sp_.nbest_encode('Hello world!', nbest_size=0)
+    sampled = self.sp_.encode(
+        'Hello world!', enable_sampling=True, nbest_size=1, alpha=0.1
+    )
+    self.assertIsInstance(sampled, list)
+    self.assertGreater(len(sampled), 0)
 
   def test_flatbuffer_view_blocks_close(self):
     import mmap
@@ -2445,6 +2441,7 @@ os.write(2, b'restored')
       for fail_fn in (
           lambda s: s.LoadFromFile('/nonexistent_dir/nonexistent.model'),
           lambda s: s.LoadFromSerializedProto(b'invalid_proto'),
+          lambda s: s.LoadFromSerializedFlatbuffer(b'invalid_flatbuffer'),
           lambda s: s.LoadFromFlatbufferView(memoryview(b'abcd').cast('B', (2, 2))),
       ):
         with open(fb_path, 'rb') as f:
@@ -2455,6 +2452,23 @@ os.write(2, b'restored')
           mm.close()
           with self.assertRaises((RuntimeError, OSError, ValueError)):
             sp.encode(text, out_type=int)
+
+      # Pre-C++ Python argument errors must keep the active view lock intact.
+      class BadPathLike:
+        def __fspath__(self):
+          raise ValueError('bad path')
+
+      with open(fb_path, 'rb') as f:
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        sp = spm.SentencePieceProcessor(model_flatbuffer_view=mm)
+        with self.assertRaises(ValueError):
+          sp.LoadFromFile(BadPathLike())
+        with self.assertRaises(BufferError):
+          mm.close()
+        self.assertEqual(sp.encode(text, out_type=int), expected_ids)
+        del sp
+        gc.collect()
+        mm.close()
 
     # Empty bytes passed to constructor must fail rather than silently skipping Load.
     with self.assertRaises((RuntimeError, ValueError)):

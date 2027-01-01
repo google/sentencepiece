@@ -32,13 +32,13 @@ SentencePiece **0.3.0** unifies the `SentencePieceProcessor` runtime with the Fl
 ### Python API (`sentencepiece.SentencePieceProcessor`)
 
 - **New Class Constructors**:
-  - `SentencePieceProcessor.from_flatbuffer(serialized: bytes) -> SentencePieceProcessor`: Loads a `.spm.fb` FlatBuffer by copying into an internal aligned buffer.
-  - `SentencePieceProcessor.from_flatbuffer_view(buffer) -> SentencePieceProcessor`: Loads a `.spm.fb` FlatBuffer with **zero-copy** directly from any 1-D contiguous buffer-protocol object (`mmap.mmap`, `multiprocessing.shared_memory.SharedMemory.buf`, `memoryview`, `numpy.ndarray`, `bytes`, `bytearray`).
+  - `SentencePieceProcessor.from_flatbuffer(model_flatbuffer: bytes | bytearray | memoryview, ...) -> SentencePieceProcessor`: Loads a `.spm.fb` FlatBuffer by copying into an internal aligned buffer.
+  - `SentencePieceProcessor.from_flatbuffer_view(model_flatbuffer_view, ...) -> SentencePieceProcessor`: Loads a `.spm.fb` FlatBuffer with **zero-copy** directly from any 1-D contiguous buffer-protocol object (`mmap.mmap`, `multiprocessing.shared_memory.SharedMemory.buf`, `memoryview`, `numpy.ndarray`, `bytes`, `bytearray`).
 - **New `__init__` Keyword Arguments**:
   - `SentencePieceProcessor(model_flatbuffer=...)`
   - `SentencePieceProcessor(model_flatbuffer_view=...)`
 - **New Instance Methods**:
-  - `LoadFromSerializedFlatbuffer(serialized: bytes) -> bool`
+  - `LoadFromSerializedFlatbuffer(serialized: bytes | bytearray | memoryview) -> bool`
   - `LoadFromFlatbufferView(buffer) -> bool`
   - `serialized_flatbuffer() -> bytes`
 - **Safe Zero-Copy Lifetime Management**:
@@ -61,11 +61,11 @@ ids = sp.encode("Hello world!")
 ## 3. Public API & Behavioral Changes in 0.3.0 (vs v0.2.3)
 
 ### 3.1 C++ `IdToPiece()` Return Type Changed to `absl::string_view`
-- **v0.2.3**: `const std::string& IdToPiece(int id) const`
+- **v0.2.3**: `const std::string& IdToPiece(int id) const` (returned `""` when unloaded; out-of-range `id` hit a `DCHECK` / undefined behavior).
 - **0.3.0**: `absl::string_view IdToPiece(int id) const`
   - Returns a zero-copy `absl::string_view`.
-  - Returns `"<unk>"` instead of crashing when `id` is out of range or no model is loaded (use `SafeIdToPiece(int id, std::string* piece)` to explicitly check bounds).
-  - Note: `PieceToId(absl::string_view piece)` is unchanged from **v0.2.3** — it returns `unk_id()` (typically `0`) when `piece` is not in the vocabulary, and `-1` only when no model is loaded or when `unk_id() == -1` (`--unk_id=-1 --byte_fallback=true`).
+  - Returns the model's `unk_piece` when `id` is out of range, or `"<unk>"` when no model is loaded or `unk_id() == -1` (use `SafeIdToPiece(int id, std::string* piece)` to explicitly check bounds).
+  - Note: `PieceToId(absl::string_view piece)` returns `unk_id()` (typically `0`) when `piece` is not in the vocabulary; when no model is loaded it now returns `-1` (v0.2.3 returned `0`).
 
 ### 3.2 Deprecation of `NBestEncode()` & Removal of `SetNBestTimeout()`, `SetModel()`, and `SetNormalizer()`
 - **`NBestEncode()` / `nbest_encode()` (and `spm_encode --output_format=nbest_piece|nbest_id`) are now deprecated.** Use `SampleEncode()` (`encode(..., enable_sampling=True)` in Python) for subword regularization instead.
@@ -74,17 +74,17 @@ ids = sp.encode("Hello world!")
   - Retained for backward compatibility on **Unigram** models (`--model_type=unigram`, `1 <= nbest_size <= 512`) as a lightweight sampling-based approximation over `SentencePieceLiteProcessor`:
     1. **1st Candidate (`nbests[0]`)**: Exact deterministic 1-best Viterbi segmentation (with its actual Viterbi model score populated even when `nbest_size == 1`; `0.0f` is used only when the normalized input is empty).
     2. **Candidates `2..k`**: Deduplicated approximate segmentations sampled deterministically via `SampleNormalized` (using a fixed-seed portable 64-bit LCG across an inverse-temperature schedule) and sorted in non-increasing Unigram model score order. Fewer than `nbest_size` candidates are returned when sampling finds fewer distinct segmentations.
-  - `nbest_size <= 0` returns an error instead of clamping to `1`.
-  - `SetNBestTimeout(int)`, `SetModel(std::unique_ptr<ModelInterface>&&)`, and `SetNormalizer(std::unique_ptr<normalizer::Normalizer>&&)` have been removed from `sentencepiece_processor.h`.
+  - Explicit `nbest_size <= 0` returns an error instead of clamping to `1`.
+  - `SetNBestTimeout(int)` (and Python `SetNBestTimeout` / `set_nbest_timeout`), `SetModel(std::unique_ptr<ModelInterface>&&)`, and `SetNormalizer(std::unique_ptr<normalizer::Normalizer>&&)` have been removed.
 
-### 3.3 `SampleEncode()` Ignores `nbest_size`
-- **v0.2.3**: For Unigram models, `nbest_size > 0` sampled from the top-$l$ A* candidates, while `nbest_size < 0` sampled from the full lattice.
-- **0.3.0**: `nbest_size` is ignored for both Unigram and BPE models; `SampleEncode` always samples directly from the full lattice (exact lattice-free Backward-Filtering, Forward-Sampling with inverse temperature `alpha` for Unigram; BPE-dropout with probability `alpha` for BPE, equivalent to `nbest_size = -1` in v0.2.3).
+### 3.3 `SampleEncode()` Ignores `nbest_size` & Unigram `alpha == 0.0`
+- **v0.2.3**: For Unigram models, `nbest_size > 0` sampled from the top-$l$ A* candidates while `nbest_size < 0` sampled from the full lattice, and `alpha == 0.0` sampled uniformly over candidate segmentations.
+- **0.3.0**: `nbest_size` is ignored for both Unigram and BPE models (in both C++ and Python); `SampleEncode` always samples directly from the full lattice (exact lattice-free Backward-Filtering, Forward-Sampling with inverse temperature `alpha` for Unigram; BPE-dropout with probability `alpha` for BPE, equivalent to `nbest_size = -1` in v0.2.3). For Unigram models, `alpha == 0.0` now returns the deterministic Viterbi segmentation.
 
-### 3.4 Deprecated `ModelProto.denormalizer_spec`
-- `ModelProto.denormalizer_spec` (field 5 in `sentencepiece_model.proto`) is now marked `[deprecated = true]` and is no longer applied at runtime.
+### 3.4 Deprecated `ModelProto.denormalizer_spec` & `--denormalization_rule_tsv`
+- `ModelProto.denormalizer_spec` (field 5 in `sentencepiece_model.proto`), `--denormalization_rule_tsv`, and `TrainerComponents::denormalizer_spec()` are now deprecated and ignored at training and inference time.
 - **v0.2.3**: `Load()` failed when `denormalizer_spec.precompiled_charsmap` was malformed.
-- **0.3.0**: The field is not parsed, so such a model loads successfully. A warning is logged when `denormalizer_spec.precompiled_charsmap` is non-empty.
+- **0.3.0**: `Load()` does not parse `denormalizer_spec`, so such a model loads successfully (logging a warning when `denormalizer_spec.precompiled_charsmap` is non-empty and omitting `denormalizer_spec` from reconstructed `model_proto()`). Training also logs a warning when `denormalizer_spec` / `--denormalization_rule_tsv` is non-empty.
 
 ### 3.5 `status()` Returns `FAILED_PRECONDITION` When No Model Is Loaded
 - **v0.2.3**: `status()` (and every method that checks it) returned `absl::StatusCode::kInternal` with `"Model is not initialized."` before a model was loaded.
@@ -92,7 +92,7 @@ ids = sp.encode("Hello world!")
 
 ### 3.6 Stricter Model Validation and Integer BPE Merge Ranks
 - **BPE scores are used as `int32` merge ranks**: BPE piece scores are truncated to integers when the model is converted to the FlatBuffer representation. Models trained by `spm_train` store integer scores and tokenize identically to v0.2.3; a third-party BPE model with fractional scores may tokenize differently where two candidate merges truncate to the same rank.
-- **Models rejected by 0.3.0 that v0.2.3 loaded**: a piece longer than 4096 bytes (v0.2.3 allowed up to 7999 bytes), a BPE piece with a NaN or out-of-`int32`-range score, a piece string that appears twice with different types (for example `<s>` as both `CONTROL` and `NORMAL`), and a CHAR model that has a `NORMAL` piece that is not exactly one Unicode character.
+- **Models rejected by 0.3.0 that v0.2.3 loaded**: a piece longer than 4096 bytes (v0.2.3 allowed up to 7999 bytes), any piece with a NaN/Inf score (or a BPE piece with an out-of-`int32`-range score), a `byte_fallback=true` model whose 256 byte pieces (`<0x00>`..`<0xFF>`) do not occupy contiguous ascending IDs, a piece string that appears twice with different types (for example `<s>` as both `CONTROL` and `NORMAL`), and a CHAR model that has a `NORMAL` piece that is not exactly one Unicode character.
 - **BPE: deep chains of `UNUSED` merges exceeding depth 100 map to `<unk>`**: Both v0.2.3 and 0.3.0 resegment merged `UNUSED` BPE pieces recursively up to depth 100 (`kMaxBpeResegmentDepth`). Beyond depth 100, v0.2.3 emitted the remaining `UNUSED` token ID as is, whereas 0.3.0 maps the un-resegmented `UNUSED` piece to `<unk>` (`unk_id`).
 - **Model accepted by 0.3.0 that v0.2.3 rejected**: a Unigram model that contains only reserved pieces (no `NORMAL`, `USER_DEFINED`, or `UNUSED` piece) now loads and encodes every input as `<unk>`.
 
@@ -102,19 +102,12 @@ ids = sp.encode("Hello world!")
 
 - **`Decode(ids)` Runs Directly on the Lite Engine**:
   - `Decode(absl::Span<const int> ids, SentencePieceText* spt)` now calls `SentencePieceLiteProcessor::Decode()` directly and builds pieces, surfaces, and offsets from its output, instead of converting ids to pieces and decoding them again.
-- **Lite `Decode()` with an Empty `unk_surface`**:
-  - An `<unk>` piece that emits nothing no longer cancels the stripping of the dummy-prefix whitespace of the following piece.
+- **Empty `unk_surface` Preserved Across FlatBuffer Conversion & Lite `Decode()`**:
+  - Explicit empty `TrainerSpec.unk_surface=""` is preserved when converting Protobuf models to FlatBuffers, and an `<unk>` piece emitting nothing no longer cancels the stripping of the dummy-prefix whitespace of the following piece.
 - **Trainer**:
-  - `TrainerInterface::LoadSentences` builds the meta-piece normalizer only when meta pieces exist, and skips the extra normalization pass otherwise.
+  - `TrainerInterface::LoadSentences` replaces meta pieces directly with a `Darts::DoubleArray` trie when meta pieces exist, and skips the pass otherwise.
+  - `TrainerInterface::InitMetaPieces` places the 256 `byte_fallback` pieces into the lowest contiguous 256-slot gap in the vocabulary (respecting custom high `pad_id`/special IDs) and validates that sufficient contiguous slots exist.
   - `MultiFileSentenceIterator` skips empty input files, and TSV input skips empty lines (#1373).
   - `--seed_sentencepiece_size=0` dynamically scales to `max(100000, 8 * vocab_size)` consistently across both corpus extraction and `--seed_sentencepieces_file` loading.
 - **Python**:
   - Pickling or deep-copying a `SentencePieceProcessor` loaded via `LoadFromFlatbufferView` / `from_flatbuffer_view` cleanly drops the internal `memoryview` lock and restores from `serialized_model_proto()`.
-- **Internal Cleanup (no public API change)**:
-  - Removed unused internal helpers (`log_domain::LogSum`, `log_domain::SanitizeDiscreteProbs`, unused trainer `Lattice` accessors) and unused build dependencies.
-
----
-
-## 5. Known Issues (Pre-release)
-
-- **Empty `unk_surface` is not preserved by the Protobuf-to-FlatBuffer conversion**: A `.model` whose `TrainerSpec.unk_surface` is explicitly set to `""` is converted without the field, so the lite engine falls back to the default `" ⁇ "`. As a result `Decode(ids)` emits `" ⁇ "` for `<unk>` while `Decode(pieces)` emits nothing. Models with the default or a non-empty `unk_surface` are unaffected.

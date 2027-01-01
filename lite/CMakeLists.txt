@@ -392,6 +392,8 @@ target_link_libraries(sentencepiece_lite_fb_converter PUBLIC
   sentencepiece_lite
   ${SPM_FLATBUFFERS_TARGET}
   ${LITE_PROTOBUF_LIB}
+  absl::bits
+  absl::flat_hash_set
   absl::status
   absl::statusor
   absl::strings
@@ -509,7 +511,7 @@ if (BUILD_TESTING OR SPM_BUILD_TEST OR SENTENCEPIECE_LITE_STANDALONE_BUILD)
     WORKING_DIRECTORY ${SPM_ROOT_DIR}
   )
 
-  if (TARGET sentencepiece-static)
+  if (TARGET sentencepiece-static AND SPM_LITE_ENABLE_ABSL)
     add_executable(sentencepiece_lite_canonical_test
       sentencepiece_lite_canonical_test.cc
     )

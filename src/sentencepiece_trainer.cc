@@ -46,6 +46,12 @@ static constexpr const char* kNormalizerKeys[] = {
     "precompiled_charsmap",
 };
 
+uint8_t PackNormalizerFlags(const NormalizerSpec& spec) {
+  return (spec.add_dummy_prefix() ? 1u : 0u) |
+         (spec.remove_extra_whitespaces() ? 2u : 0u) |
+         (spec.escape_whitespaces() ? 4u : 0u);
+}
+
 bool ContainsNormalizerKeys(
     const std::unordered_map<std::string, std::string>& kwargs,
     std::string* conflicting_key) {
@@ -443,11 +449,14 @@ absl::Status SentencePieceNormalizer::Load(
 absl::Status SentencePieceNormalizer::Load(
     std::unique_ptr<NormalizerSpec> normalizer_spec) {
   RET_CHECK(normalizer_spec) << "normalizer_spec is null";
+  auto norm = std::make_shared<normalizer::Normalizer>(*normalizer_spec);
+  absl::Status status = norm->status();
+  std::lock_guard<std::mutex> lock(mu_);
   normalizer_spec_ = std::move(normalizer_spec);
-  cached_spec_serialized_ = normalizer_spec_->SerializeAsString();
-  normalizer_ = std::make_unique<normalizer::Normalizer>(*normalizer_spec_);
-  RET_CHECK(normalizer_);
-  return normalizer_->status();
+  cached_flags_ = PackNormalizerFlags(*normalizer_spec_);
+  dirty_ = false;
+  normalizer_ = status.ok() ? std::move(norm) : nullptr;
+  return status;
 }
 
 absl::Status SentencePieceNormalizer::Load(absl::string_view filename) {
@@ -530,28 +539,34 @@ absl::Status SentencePieceNormalizer::Decompile(
   return absl::OkStatus();
 }
 
-void SentencePieceNormalizer::EnsureNormalizerInitialized() const {
-  if (!normalizer_spec_) return;
-  std::string current_serialized = normalizer_spec_->SerializeAsString();
-  if (!normalizer_ || current_serialized != cached_spec_serialized_) {
-    cached_spec_serialized_ = std::move(current_serialized);
-    normalizer_ = std::make_unique<normalizer::Normalizer>(*normalizer_spec_);
+std::shared_ptr<const normalizer::Normalizer>
+SentencePieceNormalizer::GetNormalizer() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (normalizer_ == nullptr || normalizer_spec_ == nullptr) {
+    dirty_ = false;
+    return nullptr;
   }
+  const uint8_t flags = PackNormalizerFlags(*normalizer_spec_);
+  if (dirty_ || flags != cached_flags_) {
+    normalizer_ = std::make_shared<normalizer::Normalizer>(*normalizer_spec_);
+    cached_flags_ = flags;
+    dirty_ = false;
+  }
+  return normalizer_;
 }
 
 absl::Status SentencePieceNormalizer::Normalize(absl::string_view input,
                                                 std::string* normalized) const {
-  EnsureNormalizerInitialized();
-  RET_CHECK(normalizer_);
-  return normalizer_->Normalize(input, normalized, /*norm_to_orig=*/nullptr);
+  return Normalize(input, normalized, /*norm_to_orig=*/nullptr);
 }
 
 absl::Status SentencePieceNormalizer::Normalize(
     absl::string_view input, std::string* normalized,
     std::vector<size_t>* norm_to_orig) const {
-  EnsureNormalizerInitialized();
-  RET_CHECK(normalizer_);
-  return normalizer_->Normalize(input, normalized, norm_to_orig);
+  auto norm = GetNormalizer();
+  RET_CHECK(norm);
+  ABSL_RETURN_IF_ERROR(norm->status());
+  return norm->Normalize(input, normalized, norm_to_orig);
 }
 
 std::string SentencePieceNormalizer::Normalize(absl::string_view input) const {
@@ -561,6 +576,8 @@ std::string SentencePieceNormalizer::Normalize(absl::string_view input) const {
 }
 
 NormalizerSpec* SentencePieceNormalizer::mutable_normalizer_spec() {
+  std::lock_guard<std::mutex> lock(mu_);
+  dirty_ = true;
   return normalizer_spec_.get();
 }
 

@@ -15,7 +15,10 @@
 #ifndef SENTENCEPIECE_TRAINER_H_
 #define SENTENCEPIECE_TRAINER_H_
 
+#include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -260,11 +263,13 @@ class SentencePieceNormalizer {
   [[nodiscard]] virtual std::string serialized_normalizer_spec() const;
 
  private:
-  void EnsureNormalizerInitialized() const;
+  std::shared_ptr<const normalizer::Normalizer> GetNormalizer() const;
 
-  mutable std::unique_ptr<normalizer::Normalizer> normalizer_;
+  mutable std::mutex mu_;
+  mutable std::shared_ptr<const normalizer::Normalizer> normalizer_;
   std::unique_ptr<NormalizerSpec> normalizer_spec_;
-  mutable std::string cached_spec_serialized_;
+  mutable bool dirty_ = false;
+  mutable uint8_t cached_flags_ = 0;
 };
 
 // Converts the utf8 byte spans into Unicode char span.

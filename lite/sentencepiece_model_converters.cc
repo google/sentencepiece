@@ -576,7 +576,51 @@ absl::StatusOr<std::string> ToFlatbuffer(
   }
 
   flatbuffers::FlatBufferBuilder builder;
-  auto offset = ::sentencepiece::lite::ModelProto::Pack(builder, &fbs);
+  const bool has_explicit_unk_surface =
+      proto.has_trainer_spec() && proto.trainer_spec().has_unk_surface();
+  const auto pieces_off =
+      fbs.pieces.empty() ? 0 : builder.CreateVectorOfStrings(fbs.pieces);
+  const auto scores_off =
+      fbs.scores.empty() ? 0 : builder.CreateVector(fbs.scores);
+  const auto int_scores_off =
+      fbs.int_scores.empty() ? 0 : builder.CreateVector(fbs.int_scores);
+  const auto types_off = fbs.types.empty()
+                             ? 0
+                             : builder.CreateVectorScalarCast<int8_t>(
+                                   fbs.types.data(), fbs.types.size());
+  const auto unk_surface_off =
+      (has_explicit_unk_surface || !fbs.unk_surface.empty())
+          ? builder.CreateString(fbs.unk_surface)
+          : 0;
+  const auto normalizer_spec_off =
+      fbs.normalizer_spec ? ::sentencepiece::lite::CreateNormalizerSpec(
+                                builder, fbs.normalizer_spec.get())
+                          : 0;
+  builder.ForceVectorAlignment(fbs.pieces_trie_blob.size(), sizeof(uint8_t), 8);
+  const auto pieces_trie_off = fbs.pieces_trie_blob.empty()
+                                   ? 0
+                                   : builder.CreateVector(fbs.pieces_trie_blob);
+  builder.ForceVectorAlignment(fbs.prefix_matcher_trie_blob.size(),
+                               sizeof(uint8_t), 8);
+  const auto prefix_matcher_off =
+      fbs.prefix_matcher_trie_blob.empty()
+          ? 0
+          : builder.CreateVector(fbs.prefix_matcher_trie_blob);
+  builder.ForceVectorAlignment(fbs.char_bigram_trie_blob.size(),
+                               sizeof(uint8_t), 8);
+  const auto char_bigram_off =
+      fbs.char_bigram_trie_blob.empty()
+          ? 0
+          : builder.CreateVector(fbs.char_bigram_trie_blob);
+  const auto is_direct_mapping_off =
+      fbs.is_direct_mapping.empty()
+          ? 0
+          : builder.CreateVector(fbs.is_direct_mapping);
+  const auto offset = ::sentencepiece::lite::CreateModelProto(
+      builder, pieces_off, scores_off, int_scores_off, types_off, fbs.unk_id,
+      unk_surface_off, fbs.model_type, normalizer_spec_off, pieces_trie_off,
+      prefix_matcher_off, char_bigram_off, fbs.has_direct_mappings,
+      is_direct_mapping_off, fbs.bos_id, fbs.eos_id, fbs.pad_id);
   builder.Finish(offset);
   return std::string(reinterpret_cast<const char*>(builder.GetBufferPointer()),
                      builder.GetSize());

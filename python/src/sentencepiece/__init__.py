@@ -2,6 +2,7 @@ import os
 import csv
 import io
 import importlib.resources
+import warnings
 from . import _sentencepiece
 
 def _is_sequence(x):
@@ -257,84 +258,54 @@ class SentencePieceProcessor:
             raise ValueError("Invalid return_type: {}. Must be one of {}".format(return_type, valid_types))
         return return_type
 
+    _MODEL_SOURCE_KWARGS = (
+        'model_file',
+        'model_proto',
+        'model_flatbuffer',
+        'model_flatbuffer_view',
+    )
+
+    @classmethod
+    def _from_source(cls, method_name, load_method, source, kwargs):
+        if any(k in kwargs for k in cls._MODEL_SOURCE_KWARGS):
+            raise ValueError(
+                'model_file, model_proto, model_flatbuffer, and '
+                f'model_flatbuffer_view cannot be passed via kwargs when using {method_name} classmethod.'
+            )
+        processor = cls(**kwargs)
+        getattr(processor, load_method)(source)
+        return processor
+
     @classmethod
     def from_file(cls, model_file, **kwargs):
         """Creates a SentencePieceProcessor by loading a model file from disk."""
-        if any(
-            k in kwargs
-            for k in (
-                'model_file',
-                'model_proto',
-                'model_flatbuffer',
-                'model_flatbuffer_view',
-            )
-        ):
-            raise ValueError("model_file, model_proto, model_flatbuffer, and model_flatbuffer_view cannot be passed via kwargs when using from_file classmethod.")
-        processor = cls(**kwargs)
-        processor.LoadFromFile(model_file)
-        return processor
+        return cls._from_source('from_file', 'LoadFromFile', model_file, kwargs)
 
     @classmethod
     def from_proto(cls, model_proto, **kwargs):
         """Creates a SentencePieceProcessor by loading a serialized model proto from memory."""
-        if any(
-            k in kwargs
-            for k in (
-                'model_file',
-                'model_proto',
-                'model_flatbuffer',
-                'model_flatbuffer_view',
-            )
-        ):
-            raise ValueError("model_file, model_proto, model_flatbuffer, and model_flatbuffer_view cannot be passed via kwargs when using from_proto classmethod.")
-        processor = cls(**kwargs)
-        processor.LoadFromSerializedProto(model_proto)
-        return processor
+        return cls._from_source('from_proto', 'LoadFromSerializedProto', model_proto, kwargs)
 
     @classmethod
     def from_flatbuffer(cls, model_flatbuffer, **kwargs):
         """Creates a SentencePieceProcessor by loading a serialized FlatBuffer from memory."""
-        if any(
-            k in kwargs
-            for k in (
-                'model_file',
-                'model_proto',
-                'model_flatbuffer',
-                'model_flatbuffer_view',
-            )
-        ):
-            raise ValueError("model_file, model_proto, model_flatbuffer, and model_flatbuffer_view cannot be passed via kwargs when using from_flatbuffer classmethod.")
-        processor = cls(**kwargs)
-        processor.LoadFromSerializedFlatbuffer(model_flatbuffer)
-        return processor
+        return cls._from_source('from_flatbuffer', 'LoadFromSerializedFlatbuffer', model_flatbuffer, kwargs)
 
     @classmethod
     def from_flatbuffer_view(cls, model_flatbuffer_view, **kwargs):
         """Creates a SentencePieceProcessor by zero-copy loading a FlatBuffer view (e.g. mmap)."""
-        if any(
-            k in kwargs
-            for k in (
-                'model_file',
-                'model_proto',
-                'model_flatbuffer',
-                'model_flatbuffer_view',
-            )
-        ):
-            raise ValueError("model_file, model_proto, model_flatbuffer, and model_flatbuffer_view cannot be passed via kwargs when using from_flatbuffer_view classmethod.")
-        processor = cls(**kwargs)
-        processor.LoadFromFlatbufferView(model_flatbuffer_view)
-        return processor
+        return cls._from_source('from_flatbuffer_view', 'LoadFromFlatbufferView', model_flatbuffer_view, kwargs)
 
     def Load(self,
              model_file=None,
              model_proto=None,
              model_flatbuffer=None,
              model_flatbuffer_view=None):
-        sources = [
-            x for x in (model_file, model_proto, model_flatbuffer, model_flatbuffer_view)
-            if x is not None
-        ]
-        if len(sources) > 1:
+        num_sources = sum(
+            x is not None
+            for x in (model_file, model_proto, model_flatbuffer, model_flatbuffer_view)
+        )
+        if num_sources > 1:
             raise ValueError(
                 'model_file, model_proto, model_flatbuffer, and '
                 'model_flatbuffer_view must be exclusive.'
@@ -352,47 +323,39 @@ class SentencePieceProcessor:
             'model_flatbuffer_view must be specified.'
         )
 
-    def _release_flatbuffer_ref(self):
-        ref = getattr(self, '_flatbuffer_ref', None)
-        self._flatbuffer_ref = None
-        if ref is not None:
-            ref.release()
+    def _set_flatbuffer_ref(self, new_ref=None):
+        old_ref = getattr(self, '_flatbuffer_ref', None)
+        self._flatbuffer_ref = new_ref
+        if old_ref is not None:
+            old_ref.release()
+
+    def _load(self, loader, arg, new_ref=None):
+        try:
+            result = loader(arg)
+        except BaseException:
+            if not self._processor._is_loaded():
+                self._set_flatbuffer_ref(None)
+            if new_ref is not None:
+                new_ref.release()
+            raise
+        self._set_flatbuffer_ref(new_ref)
+        return result
 
     def LoadFromFile(self, filename):
-        try:
-            result = self._processor.LoadFromFile(
-                os.fsdecode(os.fspath(filename))
-            )
-        except TypeError:
-            raise
-        except BaseException:
-            self._release_flatbuffer_ref()
-            raise
-        self._release_flatbuffer_ref()
-        return result
+        path = os.fsdecode(os.fspath(filename))
+        return self._load(self._processor.LoadFromFile, path)
 
     def LoadFromSerializedProto(self, serialized):
-        serialized = _serialize(serialized)
-        try:
-            result = self._processor.LoadFromSerializedProto(serialized)
-        except TypeError:
-            raise
-        except BaseException:
-            self._release_flatbuffer_ref()
-            raise
-        self._release_flatbuffer_ref()
-        return result
+        return self._load(
+            self._processor.LoadFromSerializedProto, _serialize(serialized)
+        )
 
     def LoadFromSerializedFlatbuffer(self, serialized):
-        try:
-            result = self._processor.LoadFromSerializedFlatbuffer(serialized)
-        except TypeError:
-            raise
-        except BaseException:
-            self._release_flatbuffer_ref()
-            raise
-        self._release_flatbuffer_ref()
-        return result
+        if isinstance(serialized, (bytearray, memoryview)):
+            serialized = bytes(serialized)
+        return self._load(
+            self._processor.LoadFromSerializedFlatbuffer, serialized
+        )
 
     def LoadFromFlatbufferView(self, buffer):
         """Loads a FlatBuffer model from `buffer` without copying (zero-copy).
@@ -405,21 +368,15 @@ class SentencePieceProcessor:
         While this processor references `buffer`, a buffer export is held, so
         `mmap.close()` / `SharedMemory.close()` raise `BufferError` (and
         `bytearray` / `numpy.ndarray` cannot be resized) instead of leaving a
-        dangling pointer. To release `buffer`, delete this processor or load
-        another model first.
+        dangling pointer. Do not mutate the buffer's contents in place (e.g.
+        a writable `bytearray` or `numpy.ndarray`) while the processor is
+        active. To release `buffer`, delete this processor or load another
+        model first.
         """
         view = memoryview(buffer)
-        try:
-            result = self._processor.LoadFromFlatbufferView(view)
-        except BaseException:
-            # The C++ processor has been reset. Release the export explicitly,
-            # since the traceback may keep `view` alive.
-            self._release_flatbuffer_ref()
-            view.release()
-            raise
-        self._release_flatbuffer_ref()
-        self._flatbuffer_ref = view
-        return result
+        return self._load(
+            self._processor.LoadFromFlatbufferView, view, new_ref=view
+        )
 
     def Encode(self,
                input,
@@ -455,14 +412,13 @@ class SentencePieceProcessor:
         if num_threads is None:
             num_threads = self._num_threads
 
-        if enable_sampling is True and (nbest_size is None or nbest_size == 0 or
-                                         nbest_size == 1 or alpha is None):
-            raise ValueError(
-                'When enable_sampling is True, We must specify "nbest_size > 1" or "nbest_size = -1", '
-                'and "alpha". "nbest_size" is enabled only on unigram mode ignored in BPE-dropout. '
-                'when "nbest_size = -1" , this method samples from all candidates on the lattice '
-                'instead of nbest segmentations.'
-            )
+        if enable_sampling is True:
+            if alpha is None:
+                raise ValueError(
+                    'When enable_sampling is True, "alpha" must be specified.'
+                )
+            if nbest_size is None:
+                nbest_size = -1
 
         if num_threads is None or not isinstance(num_threads, int):
             raise TypeError('num_threads must be int')
@@ -556,7 +512,6 @@ class SentencePieceProcessor:
 
     @staticmethod
     def _warn_nbest_deprecated():
-        import warnings
         warnings.warn(
             'NBestEncode/nbest_encode is deprecated; use Encode/encode with '
             'enable_sampling=True instead.',
@@ -583,10 +538,7 @@ class SentencePieceProcessor:
         if emit_unk_piece is None:
             emit_unk_piece = self._emit_unk_piece
         if nbest_size is None:
-            nbest_size = self._nbest_size
-
-        if nbest_size <= 0:
-            nbest_size = 1
+            nbest_size = 1 if self._nbest_size <= 0 else self._nbest_size
 
         if return_type == 'numpy':
             np = _load_numpy()

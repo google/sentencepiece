@@ -44,7 +44,7 @@ class Lattice {
     uint32_t pos;           // Unicode position in the sentence.
     uint32_t length;        // Unicode length, not UTF8 byte.
     uint32_t node_id;       // unique id in the current lattice.
-    int id;                 // vocab id. (maybe -1 for UNK)
+    int id;                 // vocab id. (-1 for BOS/EOS, 0 for UNK)
     float score;            // logprob of this sentencepiece.
     float backtrace_score;  // backtrace info used in Viterbi.
     Node* prev;             // best previous node on Viterbi path.
@@ -107,7 +107,7 @@ class TrainerModel {
   TrainerModel() = default;
   ~TrainerModel();
 
-  absl::Status status() const { return status_; }
+  absl::Status status() const { return absl::OkStatus(); }
 
   int GetPieceSize() const { return static_cast<int>(sentencepieces_.size()); }
 
@@ -129,13 +129,14 @@ class TrainerModel {
   void PopulateNodes(Lattice* lattice) const;
 
  private:
-  void BuildTrie(std::vector<std::pair<absl::string_view, int>>* pieces);
+  static absl::Status BuildTrie(
+      std::vector<std::pair<absl::string_view, int>>* pieces,
+      Darts::DoubleArray* trie, int* trie_results_size);
 
   SentencePieces sentencepieces_;
   float min_score_ = 0.0;
   std::unique_ptr<Darts::DoubleArray> trie_;
   int trie_results_size_ = 0;
-  absl::Status status_;
 };
 
 class Trainer : public TrainerInterface {
