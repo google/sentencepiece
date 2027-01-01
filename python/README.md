@@ -677,9 +677,11 @@ The previous parameter `out_type` has been renamed to **`return_type`** to bette
 *   **Backward Compatibility**: The name `out_type` remains supported as a deprecated keyword argument alias. Passing `out_type=int` will work exactly as before, mapping internally to `return_type=int`. Specifying both `return_type` and `out_type` at the same time is invalid and will raise a `ValueError`.
 
 ### 3. Removal of `immutable_proto`
-The custom C++ wrapper classes (`ImmutableSentencePieceText`, `ImmutableNBestSentencePieceText`) have been **removed**. 
-*   Using `return_type='immutable_proto'` (or `out_type='immutable_proto'`) or helper methods like `EncodeAsImmutableProto` will now raise a `ValueError`.
-*   Use `return_type='proto'` or `EncodeAsProto` instead.
+The custom C++ wrapper classes (`ImmutableSentencePieceText`, `ImmutableNBestSentencePieceText`) have been **removed**.
+
+*   Passing `return_type='immutable_proto'` (or the deprecated `out_type='immutable_proto'` alias) raises a `ValueError`.
+*   The legacy helper methods such as `EncodeAsImmutableProto` have also been removed. Calling one raises an `AttributeError` because the method no longer exists.
+*   Use `return_type='proto'` or `EncodeAsProto` when you need a `SentencePieceText` protobuf. Note that protobuf piece `begin` and `end` values are UTF-8 **byte offsets**, not Python string character offsets. To slice the original Python string by character positions, use `return_type='offset_mapping'` instead. The [Protobuf Output](#protobuf-output) and [Offset Mapping](#offset-mapping) sections above show both formats.
 
 ### 4. New Classmethod Factories
 To align with pythonic best practices and avoid overloaded constructor argument logic, `SentencePieceProcessor` now exposes clean classmethod factories to initialize processors:
