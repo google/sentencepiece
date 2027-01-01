@@ -118,6 +118,29 @@ class GenStubsTest(unittest.TestCase):
     second, _ = gen_stubs.generate()
     self.assertEqual(first, second)
 
+  def test_processor_encoding_signatures_match_runtime(self):
+    """Check parameter names and order for curated encoding/decoding APIs."""
+    cls = next(
+        node for node in ast.parse(self.committed_stub).body
+        if isinstance(node, ast.ClassDef)
+        and node.name == "SentencePieceProcessor"
+    )
+    methods = {
+        node.name: node for node in cls.body if isinstance(node, ast.FunctionDef)
+    }
+    for name in (
+        "__init__", "Encode", "encode", "NBestEncode", "nbest_encode",
+        "ParallelEncode", "parallel_encode", "Decode", "decode",
+        "Tokenize", "tokenize", "Detokenize", "detokenize",
+    ):
+      with self.subTest(method=name):
+        args = methods[name].args
+        stub_params = [
+            arg.arg for arg in args.posonlyargs + args.args + args.kwonlyargs
+        ]
+        runtime_params = list(inspect.signature(getattr(self.spp, name)).parameters)
+        self.assertEqual(runtime_params, stub_params)
+
   def test_path_like_annotations(self):
     """File-loading APIs accept path-like types and match runtime param names."""
     tree = ast.parse(self.committed_stub)

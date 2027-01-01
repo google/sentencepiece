@@ -2033,6 +2033,51 @@ os.write(2, b'restored')
           encode(text, None, True, True, nbest_size=2),
           encode(text, add_bos=True, add_eos=True, nbest_size=2))
 
+  def test_parallel_encode_positional_return_type(self):
+    sp = self.sp_
+    text = 'Hello world.'
+    for encode in (sp.parallel_encode, sp.ParallelEncode):
+      self.assertEqual(
+          encode(text, str, chunk_len=10),
+          encode(text, out_type=str, chunk_len=10))
+      self.assertEqual(
+          encode(text, int, True, False, chunk_len=10),
+          encode(text, return_type=int, add_bos=True, add_eos=False,
+                 chunk_len=10))
+
+  def test_decode_legacy_positional_out_type(self):
+    sp = self.sp_
+    ids = sp.encode(['Hello world.', 'A second sentence.'])
+    for decode in (sp.decode, sp.Decode, sp.detokenize, sp.Detokenize):
+      self.assertEqual(
+          decode(ids, str, 1), decode(ids, out_type=str, num_threads=1))
+      self.assertEqual(
+          decode(ids, bytes, 1), decode(ids, return_type=bytes, num_threads=1))
+      self.assertEqual(
+          decode(ids[0], str, 1), decode(ids[0], out_type=str, num_threads=1))
+      self.assertEqual(decode(ids, None, 1, out_type=str), decode(ids))
+
+  def test_positional_return_type_conflict(self):
+    sp = self.sp_
+    ids = sp.encode('Hello world.')
+    for method, args, kwargs in (
+        (sp.encode, ('Hello world.', str), {}),
+        (sp.ParallelEncode, ('Hello world.', str), {'chunk_len': 10}),
+        (sp.Decode, (ids, str), {}),
+        (spm.SentencePieceProcessor, (None, None, str), {}),
+    ):
+      with self.subTest(method=method.__name__):
+        with self.assertRaisesRegex(ValueError, 'Cannot specify both'):
+          method(*args, out_type=str, **kwargs)
+
+  def test_processor_legacy_positional_out_type(self):
+    proto = self.sp_.serialized_model_proto()
+    positional = spm.SentencePieceProcessor(None, proto, str, True)
+    keyword = spm.SentencePieceProcessor(
+        model_proto=proto, out_type=str, add_bos=True)
+    self.assertEqual(positional.encode('Hello world.'),
+                     keyword.encode('Hello world.'))
+
   def test_encode_return_type_explicit(self):
     sp = self.sp_
     text_str = 'hello world'
