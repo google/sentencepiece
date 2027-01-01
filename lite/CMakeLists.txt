@@ -427,6 +427,16 @@ target_link_libraries(spm_lite
 if (BUILD_TESTING OR SPM_BUILD_TEST OR SENTENCEPIECE_LITE_STANDALONE_BUILD)
   enable_testing()
 
+  if (UNIX)
+    add_test(
+      NAME spm_to_fb_write_failure_test
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/spm_to_fb_write_failure_test.sh
+              $<TARGET_FILE:spm_to_fb>
+              ${SPM_ROOT_DIR}/data/botchan_en_unigram_1000.model
+      WORKING_DIRECTORY ${SPM_ROOT_DIR}
+    )
+  endif()
+
   if (NOT TARGET gtest_main)
     include(FetchContent)
     FetchContent_Declare(
