@@ -294,6 +294,10 @@ absl::Status SentencePieceTrainer::MergeSpecsFromArgs(
     sentencepiece::NormalizerSpec spec;
     RET_CHECK(spec.ParseFromString(it_spec->second))
         << "Failed to parse " << kSerializedNormalizerSpecKey << ".";
+    // The rules are already compiled, and the TSV file may no longer exist.
+    if (!spec.precompiled_charsmap().empty()) {
+      spec.clear_normalization_rule_tsv();
+    }
     *normalizer_spec = spec;
   }
 

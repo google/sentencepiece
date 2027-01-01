@@ -1689,6 +1689,32 @@ os.write(2, b'restored')
       )
       self.assertEqual('▁bar▁orange', sp_norm.Normalize('foo apple'))
 
+  def test_trainer_with_rule_tsv_normalizer(self):
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      tsv_path = os.path.join(tmp_dir, 'rules.tsv')
+      with open(tsv_path, 'w') as f:
+        # Map 'foo' to 'bar'
+        f.write('66 6F 6F\t62 61 72\n')
+
+      def train(name, **kwargs):
+        model_prefix = os.path.join(tmp_dir, name)
+        spm.SentencePieceTrainer.Train(
+            input=os.path.join(data_dir, 'botchan.txt'),
+            model_prefix=model_prefix,
+            vocab_size=100,
+            **kwargs,
+        )
+        return spm.SentencePieceNormalizer(model_file=f'{model_prefix}.model')
+
+      from_tsv = spm.SentencePieceNormalizer(rule_tsv=tsv_path)
+      from_model = train('m_tsv', normalization_rule_tsv=tsv_path)
+      # The loaded rules are used, so the file is no longer needed.
+      os.unlink(tsv_path)
+
+      for name, normalizer in [('m1', from_tsv), ('m2', from_model)]:
+        sp_norm = train(name, normalizer=normalizer)
+        self.assertEqual('▁bar', sp_norm.Normalize('foo'))
+
       # Test conflict error
       with self.assertRaises(ValueError):
         spm.SentencePieceTrainer.Train(
