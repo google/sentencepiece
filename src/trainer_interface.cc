@@ -45,9 +45,11 @@
 #include "unicode_script.h"
 #include "util.h"
 
-// NOTE: The following flags are experimental options for L1 sparse Unigram
+// NOTE: The following flags are experimental options for new L1 sparse Unigram
 // training. They will eventually be migrated to TrainerSpec
 // (trainer_spec.proto).
+ABSL_FLAG(bool, use_sparse_pruning, false,
+          "Use continuous L1 sparse pruning in Unigram EM");
 ABSL_FLAG(
     bool, post_l1_debias, true,
     "When true (default), resets lambda penalty and re-estimates pure Unigram "
@@ -91,7 +93,9 @@ absl::Status VerifySpec(const TrainerSpec& trainer_spec,
 
   CHECK_RANGE(trainer_spec.character_coverage(), 0.98, 1.0);
   CHECK_RANGE(trainer_spec.max_sentencepiece_length(), 1, 512);
+  CHECK_RANGE(trainer_spec.num_sub_iterations(), 1, 10);
   CHECK_RANGE(trainer_spec.num_threads(), 1, 1024);
+  CHECK_RANGE(trainer_spec.shrinking_factor(), 0.5, 0.95);
   CHECK_RANGE(trainer_spec.max_sentence_length(), 10, 1073741824);
 #undef CHECK_RANGE
 
@@ -119,6 +123,11 @@ absl::Status VerifySpec(const TrainerSpec& trainer_spec,
               trainer_spec.model_type() == TrainerSpec::BPE)
         << "--auto_character_coverage is only supported in UNIGRAM or BPE "
            "model mode.";
+    if (trainer_spec.model_type() == TrainerSpec::UNIGRAM) {
+      RET_CHECK(absl::GetFlag(FLAGS_use_sparse_pruning))
+          << "--auto_character_coverage in UNIGRAM mode requires "
+             "--use_sparse_pruning=true.";
+    }
     RET_CHECK(trainer_spec.byte_fallback())
         << "--auto_character_coverage requires --byte_fallback=true.";
     RET_CHECK(trainer_spec.required_chars().empty())

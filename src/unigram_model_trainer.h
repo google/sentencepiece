@@ -78,7 +78,9 @@ class Lattice {
   using LatticePathWithScore = std::pair<std::vector<Node*>, float>;
 
   // Returns Viterbi path. All nodes must be populated in advance.
-  LatticePathWithScore Viterbi();
+  // If `excluded` is non-null, paths using that node are skipped (returns an
+  // empty path if no alternative path exists).
+  LatticePathWithScore Viterbi(const Node* excluded = nullptr);
 
   // Populates marginal probability of every node in this lattice.
   // |freq| is the frequency of the sentence.
@@ -148,6 +150,7 @@ class Trainer : public TrainerInterface {
   absl::Status Train() override;
 
  private:
+  FRIEND_TEST(UnigramTrainerTest, PruneSentencePiecesTest);
   FRIEND_TEST(UnigramTrainerTest, PruneUnreachableSentencePiecesTest);
 
   // Loads and returns seed sentencepieces from external TSV file specified in
@@ -168,10 +171,23 @@ class Trainer : public TrainerInterface {
   std::vector<float> RunEStep(const TrainerModel& model, float* objective,
                               int64_t* num_tokens) const;
 
+  // Executes the M step of EM with the expected frequency and
+  // returns new pieces.
+  TrainerModel::SentencePieces RunMStep(
+      const TrainerModel& model, const std::vector<float>& expected) const;
+
+  // Heuristically prunes the current pieces.
+  // This is called after each EM sub-iteration.
+  TrainerModel::SentencePieces PruneSentencePieces(
+      const TrainerModel& model) const;
+
   // Prunes unreachable sentencepieces whose score is strictly lower than
   // their alternative decomposition (Viterbi score inversion).
   TrainerModel::SentencePieces PruneUnreachableSentencePieces(
       const TrainerModel& model) const;
+
+  // Runs classic discrete pruning EM loop (shrinking_factor per epoch).
+  absl::Status TrainDiscretePruning(TrainerModel* model);
 
   // Runs continuous L1 relaxation proximal sparse pruning EM loop.
   absl::Status TrainSparsePruning(TrainerModel* model);

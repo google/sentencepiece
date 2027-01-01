@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "absl/flags/flag.h"
 #include "absl/log/log.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
@@ -274,6 +275,42 @@ TEST(UnigramTrainerTest, PruneUnreachableSentencePiecesTest) {
   EXPECT_EQ(expected, pruned_names);
 }
 
+TEST(UnigramTrainerTest, PruneSentencePiecesTest) {
+  TrainerSpec trainer_spec;
+  trainer_spec.set_vocab_size(4);
+  trainer_spec.set_shrinking_factor(0.75);
+  trainer_spec.set_num_threads(1);
+  NormalizerSpec normalizer_spec;
+
+  TrainerModel model;
+  // "a", "b", "c", "d" are single chars (no alternative -> kept when freq > 0).
+  // "ab" (-0.5) beats "a"+"b" (-4.0) with high freq -> kept by loss ranking.
+  // "cd" (-0.5) beats "c"+"d" (-4.0) with low freq -> pruned by loss ranking.
+  // "bc" (-5.0) is shadowed by "b"+"c" (-4.0) -> safely removed.
+  // "ac" (-0.5) never appears in sentences_ (freq == 0) -> safely removed.
+  TrainerModel::SentencePieces pieces = {
+      {"a", -2.0f},  {"b", -2.0f},  {"c", -2.0f},  {"d", -2.0f},
+      {"ab", -0.5f}, {"cd", -0.5f}, {"bc", -5.0f}, {"ac", -0.5f},
+  };
+  EXPECT_TRUE(model.SetSentencePieces(std::move(pieces)).ok());
+
+  Trainer trainer(trainer_spec, normalizer_spec);
+  // 8 * 0.75 = 6, desired_vocab_size_ = 5 -> pruned_size = max(5, 6) = 6;
+  // use shrinking_factor = 0.5 -> max(5, 4) = 5 so only 1 of {"ab", "cd"} fits.
+  trainer.trainer_spec_.set_shrinking_factor(0.5);
+  trainer.desired_vocab_size_ = 5;
+  trainer.sentences_ = {{"a", 5},   {"b", 5},  {"c", 5}, {"d", 5},
+                        {"ab", 50}, {"cd", 1}, {"bc", 5}};
+
+  const auto pruned = trainer.PruneSentencePieces(model);
+  std::vector<std::string> pruned_names;
+  for (const auto& p : pruned) {
+    pruned_names.push_back(p.first);
+  }
+  EXPECT_THAT(pruned_names,
+              ::testing::UnorderedElementsAre("a", "b", "c", "d", "ab"));
+}
+
 struct TrainerResult {
   std::string sentence_pieces;
   std::vector<std::pair<std::string, float>> seed_pieces_and_probs;
@@ -401,11 +438,36 @@ TEST(UnigramTrainerTest, EndToEndTest) {
   LOG(INFO) << "[" << absl::StrJoin(tok, " ") << std::endl;
   EXPECT_EQ(
       WS
-      " 吾輩 《 わが はい 》 は猫である 。 名前はまだ 無い 。 どこで 生れ たか "
-      "とんと 見当 《 け ん とう 》 が つかぬ 。 何でも 薄 暗 いじめ じめ "
+      " 吾輩 《 わが はい 》 は猫である 。 名前はまだ 無い 。 どこで 生れ た "
+      "か とんと 見当 《 け ん とう 》 が つかぬ 。 何でも 薄 暗 いじめ じめ "
       "した 所で ニャーニャー 泣 いていた 事 だけは 記憶 している 。",
       absl::StrJoin(tok, " "));
 #endif
+}
+
+TEST(UnigramTrainerTest, SparsePruningEndToEndTest) {
+  const std::string input =
+      filesystem::JoinPath(::testing::SrcDir(), "wagahaiwa_nekodearu.txt");
+  const std::string model_prefix =
+      filesystem::JoinPath(::testing::TempDir(), "tmp_sparse_model");
+
+  const bool prev_flag = absl::GetFlag(FLAGS_use_sparse_pruning);
+  absl::SetFlag(&FLAGS_use_sparse_pruning, true);
+  auto status = SentencePieceTrainer::Train(
+      absl::StrCat("--model_prefix=", model_prefix, " --input=", input,
+                   " --vocab_size=1000 --normalization_rule_name=identity",
+                   " --model_type=unigram --auto_character_coverage=true",
+                   " --byte_fallback=true --max_sentence_length=2048"));
+  absl::SetFlag(&FLAGS_use_sparse_pruning, prev_flag);
+  ASSERT_TRUE(status.ok()) << status;
+
+  SentencePieceProcessor sp;
+  ASSERT_TRUE(sp.Load(model_prefix + ".model").ok());
+  EXPECT_EQ(1000, sp.GetPieceSize());
+
+  std::vector<std::string> tok;
+  ASSERT_TRUE(sp.Encode("吾輩は猫である。", &tok).ok());
+  EXPECT_FALSE(tok.empty());
 }
 
 }  // namespace

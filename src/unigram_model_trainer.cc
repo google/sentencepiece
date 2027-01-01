@@ -21,6 +21,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -46,6 +47,18 @@
 namespace sentencepiece {
 namespace unigram {
 namespace {
+
+double Digamma(double x) {
+  double result = 0.0;
+  for (; x < 7; ++x) result -= 1 / x;
+  x -= 1.0 / 2.0;
+  const double xx = 1.0 / x;
+  const double xx2 = xx * xx;
+  const double xx4 = xx2 * xx2;
+  result += std::log(x) + (1.0 / 24.0) * xx2 - (7.0 / 960.0) * xx4 +
+            (31.0 / 8064.0) * xx4 * xx2 - (127.0 / 30720.0) * xx4 * xx4;
+  return result;
+}
 
 template <typename IT>
 void ToLogProb(IT begin, IT end) {
@@ -287,16 +300,19 @@ Lattice::Node* Lattice::Insert(int pos, int length) {
   return node;
 }
 
-Lattice::LatticePathWithScore Lattice::Viterbi() {
+Lattice::LatticePathWithScore Lattice::Viterbi(const Node* excluded) {
   const size_t len = size();
   if (len == 0) return {};
 
   for (size_t pos = 0; pos <= len; ++pos) {
     for (Node* rnode : begin_nodes_[pos]) {
+      if (rnode == excluded) continue;
       rnode->prev = nullptr;
       float best_score = 0.0;
       Node* best_node = nullptr;
       for (Node* lnode : end_nodes_[pos]) {
+        if (lnode == excluded) continue;
+        if (pos > 0 && lnode->prev == nullptr) continue;
         const float score = lnode->backtrace_score + rnode->score;
         if (best_node == nullptr || score > best_score) {
           best_node = lnode;
@@ -304,6 +320,7 @@ Lattice::LatticePathWithScore Lattice::Viterbi() {
         }
       }
       if (best_node == nullptr) {
+        if (excluded != nullptr) continue;
         LOG(ERROR) << "Failed to find the best path in Viterbi.";
         return {};
       }
@@ -313,8 +330,11 @@ Lattice::LatticePathWithScore Lattice::Viterbi() {
   }
 
   std::vector<Node*> results;
-  if (begin_nodes_[len].empty() || begin_nodes_[len][0] == nullptr) {
-    LOG(ERROR) << "EOS node is missing in Viterbi.";
+  if (begin_nodes_[len].empty() || begin_nodes_[len][0] == nullptr ||
+      begin_nodes_[len][0]->prev == nullptr) {
+    if (excluded == nullptr) {
+      LOG(ERROR) << "EOS node is missing in Viterbi.";
+    }
     return {};
   }
   float score = begin_nodes_[len][0]->backtrace_score;
@@ -327,7 +347,9 @@ Lattice::LatticePathWithScore Lattice::Viterbi() {
     }
   }
 
-  std::reverse(results.begin(), results.end());
+  if (results.size() > 1) {
+    std::reverse(results.begin(), results.end());
+  }
 
   return {results, score};
 }
@@ -857,6 +879,178 @@ std::vector<float> Trainer::RunEStep(const TrainerModel& model, float* obj,
   return expected[0];
 }
 
+TrainerModel::SentencePieces Trainer::RunMStep(
+    const TrainerModel& model, const std::vector<float>& expected) const {
+  const auto& sentencepieces = model.GetSentencePieces();
+  CHECK_EQ(sentencepieces.size(), expected.size());
+  TrainerModel::SentencePieces new_sentencepieces;
+
+  float sum = 0.0;
+  for (size_t i = 0; i < expected.size(); ++i) {
+    const float freq = expected[i];
+
+    // Filter infrequent sentencepieces here.
+    constexpr float kExpectedFrequencyThreshold = 0.5;
+    if (freq < kExpectedFrequencyThreshold) {
+      continue;
+    }
+
+    new_sentencepieces.emplace_back(sentencepieces[i].first, freq);
+    sum += freq;
+  }
+
+  // Here we do not use the original EM, but use the
+  // Bayesianified/DPified EM algorithm.
+  // https://cs.stanford.edu/~pliang/papers/tutorial-acl2007-talk.pdf
+  // This modification will act as a sparse prior.
+  const float logsum = Digamma(sum);
+  for (auto& w : new_sentencepieces) {
+    w.second = Digamma(w.second) - logsum;
+  }
+
+  return new_sentencepieces;
+}
+
+TrainerModel::SentencePieces Trainer::PruneSentencePieces(
+    const TrainerModel& model) const {
+  const auto& sentencepieces = model.GetSentencePieces();
+
+  Lattice lattice;
+  std::vector<bool> always_keep(sentencepieces.size(), true);
+  std::vector<std::vector<int>> alternatives(sentencepieces.size());
+
+  // First, segment each current sentencepiece to know how it is resegmented if
+  // removed from the vocabulary. Because `self_node` is the unique single-node
+  // path spanning [0, len), running Viterbi while excluding `self_node` yields
+  // the exact best alternative segmentation without requiring A* NBest search.
+  for (size_t i = 0; i < sentencepieces.size(); ++i) {
+    const auto& w = sentencepieces[i];
+    lattice.SetSentence(w.first);
+    model.PopulateNodes(&lattice);
+
+    Lattice::Node* self_node = nullptr;
+    for (Lattice::Node* node : lattice.begin_nodes(0)) {
+      if (node->id == static_cast<int>(i) &&
+          node->length == static_cast<uint32_t>(lattice.size())) {
+        self_node = node;
+        break;
+      }
+    }
+    if (!self_node) {
+      always_keep[i] = false;
+      continue;
+    }
+
+    const auto alt_path = lattice.Viterbi(self_node);
+    if (alt_path.first.empty()) {
+      // No alternative segmentation exists (e.g., single character). Always
+      // keep this sentencepiece.
+      always_keep[i] = true;
+      continue;
+    }
+    if (alt_path.second > self_node->score) {
+      // Can safely remove this sentencepiece if its Viterbi path is split.
+      always_keep[i] = false;
+    } else {
+      always_keep[i] = true;
+      for (const auto* node : alt_path.first) {
+        alternatives[i].push_back(node->id);
+      }
+    }
+  }
+
+  // Second, segment all sentences to compute token frequencies
+  // with a unigram language model using the Viterbi path.
+  std::vector<float> freq(sentencepieces.size(), 0.0);
+  {
+    std::vector<std::vector<float>> freqs(trainer_spec_.num_threads());
+
+    auto pool = std::make_unique<ThreadPool>(trainer_spec_.num_threads());
+    for (int n = 0; n < trainer_spec_.num_threads(); ++n) {
+      freqs[n].resize(sentencepieces.size(), 0.0);
+
+      pool->Schedule([&, n]() {
+        Lattice lattice;
+        for (size_t i = n; i < sentences_.size();
+             i += trainer_spec_.num_threads()) {
+          const auto& w = sentences_[i];
+          lattice.SetSentence(w.first);
+          model.PopulateNodes(&lattice);
+          for (const auto* node : lattice.Viterbi().first) {
+            if (node->id >= 0) {
+              freqs[n][node->id] += w.second;
+            }
+          }
+        }
+      });
+    }
+    pool.reset(nullptr);
+
+    for (int n = 0; n < trainer_spec_.num_threads(); ++n) {
+      for (size_t i = 0; i < sentencepieces.size(); ++i) {
+        freq[i] += freqs[n][i];
+      }
+    }
+  }
+
+  const float sum = std::accumulate(freq.begin(), freq.end(), 0.0);
+  const float logsum = std::log(static_cast<double>(sum));
+  std::vector<std::pair<int, float>> candidates;
+  TrainerModel::SentencePieces new_sentencepieces;
+
+  // Finally, computes how likely the LM likelihood is reduced if
+  // the sentencepiece[i] is removed from the vocabulary.
+  // Since the exact computation of loss is difficult, we compute the
+  // loss approximately by assuming that all sentencepiece[i] in the sentences
+  // are replaced with alternatives[i] when sentencepiece[i] is removed.
+  for (size_t i = 0; i < sentencepieces.size(); ++i) {
+    if (freq[i] == 0 || !always_keep[i]) {
+      // not found in Viterbi path. Can remove this entry safely.
+      continue;
+    } else if (alternatives[i].empty()) {
+      // no alternatives. Keeps this entry.
+      new_sentencepieces.push_back(sentencepieces[i]);
+    } else {
+      // The logprob with the sentencepiece[i].
+      const float logprob_sp = std::log(static_cast<double>(freq[i])) - logsum;
+
+      // After removing the sentencepiece[i], its frequency freq[i] is
+      // re-assigned to alternatives.
+      // new_sum = current_sum - freq[i] + freq[i] * alternatives[i].size()
+      //         = current_sum + freq[i] * (alternatives[i] - 1)
+      const float logsum_alt = std::log(
+          static_cast<double>(sum + freq[i] * (alternatives[i].size() - 1)));
+
+      // The frequencies of alternatives are increased by freq[i].
+      float logprob_alt = 0.0;
+      for (const int n : alternatives[i]) {
+        logprob_alt +=
+            (std::log(static_cast<double>(freq[n] + freq[i])) - logsum_alt);
+      }
+
+      // loss: the diff of likelihood after removing the sentencepieces[i].
+      float F = freq[i] / sum;  // normalized token frequency
+      const float loss = F * (logprob_sp - logprob_alt);
+      candidates.emplace_back(i, loss);
+    }
+  }
+
+  const int pruned_size =
+      std::max<int>(desired_vocab_size_,
+                    trainer_spec_.shrinking_factor() * sentencepieces.size());
+
+  // Keeps trainer_spec_.shrinking_factor * sentencepieces.size() pieces.
+  // shrinking_factor is 0.75 by default.
+  for (const auto& w : Sorted(candidates)) {
+    if (new_sentencepieces.size() == static_cast<size_t>(pruned_size)) {
+      break;
+    }
+    new_sentencepieces.emplace_back(sentencepieces[w.first]);
+  }
+
+  return new_sentencepieces;
+}
+
 TrainerModel::SentencePieces Trainer::PruneUnreachableSentencePieces(
     const TrainerModel& model) const {
   const auto& sentencepieces = model.GetSentencePieces();
@@ -881,24 +1075,17 @@ TrainerModel::SentencePieces Trainer::PruneUnreachableSentencePieces(
     }
 
     if (!self_node) continue;
-    const float original_score = self_node->score;
 
-    // Temporarily disable the self_node to force Viterbi to find an alternative
-    // path.
-    self_node->score = -std::numeric_limits<float>::infinity();
-
-    const auto alt_path = lattice.Viterbi();
-
-    // Restore original score.
-    self_node->score = original_score;
+    // Exclude `self_node` to force Viterbi to find the best alternative path.
+    const auto alt_path = lattice.Viterbi(self_node);
 
     // If an alternative path exists and its score is strictly higher than
-    // original_score, then the piece is shadowed by its decomposition and
+    // `self_node->score`, then the piece is shadowed by its decomposition and
     // unreachable in Viterbi.
-    if (!alt_path.first.empty() && alt_path.second > original_score) {
+    if (!alt_path.first.empty() && alt_path.second > self_node->score) {
       ++unreachable_count;
       LOG(INFO) << "Pruned unreachable piece: ID=" << i << " piece='" << w.first
-                << "' (score=" << original_score
+                << "' (score=" << self_node->score
                 << " vs alt_score=" << alt_path.second << ")";
       continue;
     }
@@ -966,8 +1153,8 @@ absl::Status Trainer::Train() {
   ABSL_RETURN_IF_ERROR(model.status());
   ABSL_RETURN_IF_ERROR(LoadSentences());
   // Note: Prerequisites for auto_character_coverage (e.g.,
-  // --byte_fallback=true) are already validated in VerifySpec() during
-  // TrainerInterface initialization / LoadSentences().
+  // --use_sparse_pruning=true and --byte_fallback=true) are already validated
+  // in VerifySpec() during TrainerInterface initialization / LoadSentences().
   if (!trainer_spec_.auto_character_coverage()) {
     RET_CHECK(!required_chars_.empty());
   }
@@ -989,7 +1176,12 @@ absl::Status Trainer::Train() {
 
   desired_vocab_size_ = static_cast<size_t>(trainer_spec_.vocab_size() * 1.1);
 
-  ABSL_RETURN_IF_ERROR(TrainSparsePruning(&model));
+  const bool use_sparse = absl::GetFlag(FLAGS_use_sparse_pruning);
+  if (use_sparse) {
+    ABSL_RETURN_IF_ERROR(TrainSparsePruning(&model));
+  } else {
+    ABSL_RETURN_IF_ERROR(TrainDiscretePruning(&model));
+  }
 
   auto reachable_pieces = PruneUnreachableSentencePieces(model);
   ABSL_RETURN_IF_ERROR(model.SetSentencePieces(std::move(reachable_pieces)));
@@ -1009,6 +1201,46 @@ int64_t ComputeTotalCorpusBytes(const TrainerInterface::Sentences& sentences) {
   return total_corpus_bytes;
 }
 }  // namespace
+
+absl::Status Trainer::TrainDiscretePruning(TrainerModel* model) {
+  const int64_t total_corpus_bytes = ComputeTotalCorpusBytes(sentences_);
+  auto calc_bytes_per_tok = [&](int64_t tokens) -> float {
+    return (tokens > 0) ? static_cast<float>(total_corpus_bytes) / tokens
+                        : 0.0f;
+  };
+  while (true) {
+    // Sub-EM iteration.
+    for (int iter = 0; iter < trainer_spec_.num_sub_iterations(); ++iter) {
+      // Executes E step
+      float objective = 0.0;
+      int64_t num_tokens = 0;
+      const auto expected = RunEStep(*model, &objective, &num_tokens);
+
+      // Executes M step.
+      auto new_sentencepieces = RunMStep(*model, expected);
+      ABSL_RETURN_IF_ERROR(
+          model->SetSentencePieces(std::move(new_sentencepieces)));
+
+      LOG(INFO) << "EM sub_iter=" << iter << " size=" << model->GetPieceSize()
+                << " obj=" << objective << " num_tokens=" << num_tokens
+                << " bytes/tok=" << calc_bytes_per_tok(num_tokens);
+    }  // end of Sub EM iteration
+
+    // Prunes pieces (eliminates unreachable/zero-frequency pieces created in
+    // M-step).
+    auto new_sentencepieces = PruneSentencePieces(*model);
+    ABSL_RETURN_IF_ERROR(
+        model->SetSentencePieces(std::move(new_sentencepieces)));
+
+    // Stops the iteration when the size of sentences reaches to the
+    // desired symbol size.
+    if (model->GetPieceSize() <= desired_vocab_size_) {
+      break;
+    }
+  }  // end of EM iteration
+
+  return absl::OkStatus();
+}
 
 absl::Status Trainer::TrainSparsePruning(TrainerModel* model) {
   const int64_t total_corpus_bytes = ComputeTotalCorpusBytes(sentences_);

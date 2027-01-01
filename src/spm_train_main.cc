@@ -58,8 +58,12 @@ ABSL_FLAG(int32_t, seed_sentencepiece_size,
           "the size of seed sentencepieces");
 ABSL_FLAG(std::string, seed_sentencepieces_file, "",
           "file to load seed sentencepieces from");
+ABSL_FLAG(double, shrinking_factor, kDefaultTrainerSpec.shrinking_factor(),
+          "Keeps top shrinking_factor pieces with respect to the loss");
 ABSL_FLAG(int32_t, num_threads, kDefaultTrainerSpec.num_threads(),
           "number of threads for training");
+ABSL_FLAG(int32_t, num_sub_iterations, kDefaultTrainerSpec.num_sub_iterations(),
+          "number of EM sub-iterations");
 ABSL_FLAG(int32_t, max_sentencepiece_length,
           kDefaultTrainerSpec.max_sentencepiece_length(),
           "maximum length of sentence piece");
@@ -156,10 +160,6 @@ ABSL_RETIRED_FLAG(int32_t, mining_sentence_size, 0,
                   "the size of sentences the trainer mines");
 ABSL_RETIRED_FLAG(int32_t, training_sentence_size, 0,
                   "the size of sentences the trainer trains");
-ABSL_RETIRED_FLAG(double, shrinking_factor, 0.75,
-                  "Keeps top shrinking_factor pieces with respect to the loss");
-ABSL_RETIRED_FLAG(int32_t, num_sub_iterations, 2,
-                  "number of EM sub-iterations");
 ABSL_RETIRED_FLAG(bool, train_extremely_large_corpus, false,
                   "Increase bit depth for unigram tokenization.");
 ABSL_RETIRED_FLAG(bool, enable_differential_privacy, false,
@@ -230,7 +230,9 @@ int main(int argc, char* argv[]) {
   SetTrainerSpecFromFlag(shuffle_input_sentence);
   SetTrainerSpecFromFlag(seed_sentencepiece_size);
   SetTrainerSpecFromFlag(seed_sentencepieces_file);
+  SetTrainerSpecFromFlag(shrinking_factor);
   SetTrainerSpecFromFlag(num_threads);
+  SetTrainerSpecFromFlag(num_sub_iterations);
   SetTrainerSpecFromFlag(max_sentencepiece_length);
   SetTrainerSpecFromFlag(max_sentence_length);
   SetTrainerSpecFromFlag(split_by_unicode_script);

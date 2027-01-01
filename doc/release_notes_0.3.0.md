@@ -86,16 +86,11 @@ ids = sp.encode("Hello world!")
 - **v0.2.3**: `Load()` failed when `denormalizer_spec.precompiled_charsmap` was malformed.
 - **0.3.0**: The field is not parsed, so such a model loads successfully. A warning is logged when `denormalizer_spec.precompiled_charsmap` is non-empty.
 
-### 3.5 Unigram L1 Sparse Pruning Now Default (Legacy Discrete Pruning Removed)
-- Continuous L1 proximal sparse pruning (`TrainSparsePruning`) is now the default and sole Unigram training algorithm in 0.3.0, and the legacy discrete pruning EM loop (`TrainDiscretePruning`) and `--use_sparse_pruning` flag have been removed.
-- `--auto_character_coverage=true` now works out of the box with `--model_type=unigram --byte_fallback=true` across both CLI and Python/C++ APIs.
-- `TrainerSpec.shrinking_factor` and `TrainerSpec.num_sub_iterations` are marked `[deprecated = true]` in `sentencepiece_model.proto` (and retired in `spm_train`).
-
-### 3.6 `status()` Returns `FAILED_PRECONDITION` When No Model Is Loaded
+### 3.5 `status()` Returns `FAILED_PRECONDITION` When No Model Is Loaded
 - **v0.2.3**: `status()` (and every method that checks it) returned `absl::StatusCode::kInternal` with `"Model is not initialized."` before a model was loaded.
 - **0.3.0**: The same condition returns `absl::StatusCode::kFailedPrecondition` with the same message. Code that only checks `status().ok()` is unaffected.
 
-### 3.7 Stricter Model Validation and Integer BPE Merge Ranks
+### 3.6 Stricter Model Validation and Integer BPE Merge Ranks
 - **BPE scores are used as `int32` merge ranks**: BPE piece scores are truncated to integers when the model is converted to the FlatBuffer representation. Models trained by `spm_train` store integer scores and tokenize identically to v0.2.3; a third-party BPE model with fractional scores may tokenize differently where two candidate merges truncate to the same rank.
 - **Models rejected by 0.3.0 that v0.2.3 loaded**: a piece longer than 4096 bytes (v0.2.3 allowed up to 7999 bytes), a BPE piece with a NaN or out-of-`int32`-range score, a piece string that appears twice with different types (for example `<s>` as both `CONTROL` and `NORMAL`), and a CHAR model that has a `NORMAL` piece that is not exactly one Unicode character.
 - **BPE: deep chains of `UNUSED` merges exceeding depth 100 map to `<unk>`**: Both v0.2.3 and 0.3.0 resegment merged `UNUSED` BPE pieces recursively up to depth 100 (`kMaxBpeResegmentDepth`). Beyond depth 100, v0.2.3 emitted the remaining `UNUSED` token ID as is, whereas 0.3.0 maps the un-resegmented `UNUSED` piece to `<unk>` (`unk_id`).
