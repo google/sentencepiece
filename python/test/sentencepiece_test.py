@@ -159,6 +159,45 @@ class TestSentencepieceProcessor(unittest.TestCase):
     self.assertEqual(
         self.sp_.normalize(['a  b', ' c']), self.sp_.normalize(('a  b', ' c')))
 
+  def test_batch_copies_bytearray(self):
+    # A bytearray can be changed or resized while the C++ code uses it.
+    sp = self.sp_
+
+    class ChangingPieces:
+      """Changes the piece it has already returned when the next one is read."""
+
+      def __init__(self, change):
+        self.first = bytearray(b'Hello' * 40)
+        self.change = change
+
+      def __len__(self):
+        return 2
+
+      def __getitem__(self, i):
+        if i == 0:
+          return self.first
+        if i == 1:
+          self.change(self.first)
+          return b'world'
+        raise IndexError(i)
+
+    def overwrite(piece):
+      piece[:] = b'X' * len(piece)
+
+    expected = 'Hello' * 40 + 'world'
+    for change in (overwrite, bytearray.clear):
+      self.assertEqual(
+          expected, sp._processor._DecodePieces(ChangingPieces(change)))
+      self.assertEqual(
+          [expected],
+          sp._processor._DecodePiecesBatch([ChangingPieces(change)], 1, None))
+
+    # Results for an unchanged bytearray are the same as for bytes.
+    texts = [b'Hello world.', b'', b'This is a test']
+    self.assertEqual(
+        sp.encode(texts, return_type=int),
+        sp.encode([bytearray(t) for t in texts], return_type=int))
+
   def test_normalizer_and_flatbuffer_bytes_like(self):
     proto = self.sp_.serialized_model_proto()
     expected = spm.SentencePieceNormalizer(model_proto=proto).normalize(' a  b ')
