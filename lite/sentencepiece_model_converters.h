@@ -18,10 +18,13 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <string_view>
 
 #include "absl/numeric/bits.h"
 #include "absl/status/statusor.h"
+#include "sentencepiece_lite.h"
 #include "sentencepiece_model.pb.h"
 
 namespace sentencepiece::lite {
@@ -30,10 +33,10 @@ namespace sentencepiece::lite {
 struct ConverterOptions {
   // If true, skips building the character bigram trie during conversion.
   // - In BPE mode: This option is ignored (bigrams are always built).
-  // - In Unigram mode: Setting this to true speeds up model conversion and
-  //   reduces model size. However, pre-tokenization
-  //   (PretokenizeAtSafeBoundaries) becomes unavailable because it relies on
-  //   the character bigram trie.
+  // - In Unigram and MaxMatch modes: Setting this to true speeds up model
+  //   conversion and reduces model size. However, pre-tokenization
+  //   (PretokenizeAtSafeBoundaries) and CachedSentencePieceLite chunking
+  //   become unavailable because they rely on the character bigram trie.
   bool skip_char_bigrams = false;
 
   // If true, automatically converts pieces containing null bytes ('\0') into
@@ -52,6 +55,16 @@ struct ConverterOptions {
   // fall back to and operate as UNIGRAM at runtime in
   // SentencePieceLiteProcessor.
   bool allow_unsupported_model_type = false;
+
+  // TEMPORARY: If true, enables MAXMATCH model conversion.
+  // Official support for MAXMATCH will be introduced in 0.3.0.
+  // Since MaxMatch is agnostic to the training algorithm, trained models from
+  // either Unigram or BPE can work with MaxMatch.
+  // TODO(taku): Decide how to configure/reconcile the training-time model type
+  // and the tokenization-time model type.
+  // - If set to true, converts the model to ModelType_MAXMATCH in the output
+  //   FlatBuffers.
+  bool temporary_enable_maxmatch = false;
 };
 
 // Converts a standard SentencePiece ModelProto into a serialized FlatBuffers
@@ -118,6 +131,28 @@ struct ConverterOptions {
 absl::StatusOr<std::string> ToFlatbuffer(
     const ::sentencepiece::ModelProto& proto,
     const ConverterOptions& options = {});
+
+// Converts `proto` to FlatBuffers on the fly via `ToFlatbuffer` and constructs
+// a `SentencePieceLiteProcessor` owning the converted buffer.
+absl::StatusOr<std::unique_ptr<SentencePieceLiteProcessor>>
+CreateProcessorFromModelProto(const ::sentencepiece::ModelProto& proto,
+                              const ConverterOptions& options = {});
+
+// Creates a `SentencePieceLiteProcessor` owning its backing FlatBuffers buffer
+// from `serialized_model`, which may be either a pre-converted FlatBuffers
+// model (`.spm.fb`) or a serialized `ModelProto` (`.model`).
+//
+// Tries FlatBuffers loading first and falls back to parsing and converting a
+// `ModelProto`. `options` applies only on the `ModelProto` path and is ignored
+// for pre-converted FlatBuffers models.
+//
+// Note: `.spm.fb` inputs are copied into an owned, aligned buffer (not
+// zero-copy). Callers that have fully migrated to `.spm.fb` should construct
+// `SentencePieceLiteProcessor` directly via `:sentencepiece_lite` for zero-copy
+// loading and minimal dependencies.
+absl::StatusOr<std::unique_ptr<SentencePieceLiteProcessor>>
+CreateProcessorFromSerializedModel(std::string_view serialized_model,
+                                   const ConverterOptions& options = {});
 
 // Swaps the 32-bit Darts trie words in `precompiled_charsmap` in-place between
 // little-endian (ModelProto wire format) and big-endian (FlatBuffer format on

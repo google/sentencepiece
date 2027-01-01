@@ -73,13 +73,13 @@ ids = sp.encode("Hello world!")
 - **0.3.0**:
   - Retained for backward compatibility on **Unigram** models (`--model_type=unigram`, `1 <= nbest_size <= 512`) as a lightweight sampling-based approximation over `SentencePieceLiteProcessor`:
     1. **1st Candidate (`nbests[0]`)**: Exact deterministic 1-best Viterbi segmentation (with its actual Viterbi model score populated even when `nbest_size == 1`; `0.0f` is used only when the normalized input is empty).
-    2. **Candidates `2..k`**: Deduplicated approximate segmentations sampled deterministically via `SampleNormalized` (using a fixed-seed portable 64-bit LCG across a Gumbel-Max temperature schedule) and sorted in non-increasing Unigram model score order. Fewer than `nbest_size` candidates are returned when sampling finds fewer distinct segmentations.
+    2. **Candidates `2..k`**: Deduplicated approximate segmentations sampled deterministically via `SampleNormalized` (using a fixed-seed portable 64-bit LCG across an inverse-temperature schedule) and sorted in non-increasing Unigram model score order. Fewer than `nbest_size` candidates are returned when sampling finds fewer distinct segmentations.
   - `nbest_size <= 0` returns an error instead of clamping to `1`.
   - `SetNBestTimeout(int)`, `SetModel(std::unique_ptr<ModelInterface>&&)`, and `SetNormalizer(std::unique_ptr<normalizer::Normalizer>&&)` have been removed from `sentencepiece_processor.h`.
 
 ### 3.3 `SampleEncode()` Ignores `nbest_size`
 - **v0.2.3**: For Unigram models, `nbest_size > 0` sampled from the top-$l$ A* candidates, while `nbest_size < 0` sampled from the full lattice.
-- **0.3.0**: `nbest_size` is ignored for both Unigram and BPE models; `SampleEncode` always samples directly from the full lattice (Gumbel-Max dynamic programming with inverse temperature `alpha` for Unigram; BPE-dropout with probability `alpha` for BPE, equivalent to `nbest_size = -1` in v0.2.3).
+- **0.3.0**: `nbest_size` is ignored for both Unigram and BPE models; `SampleEncode` always samples directly from the full lattice (exact lattice-free Backward-Filtering, Forward-Sampling with inverse temperature `alpha` for Unigram; BPE-dropout with probability `alpha` for BPE, equivalent to `nbest_size = -1` in v0.2.3).
 
 ### 3.4 Deprecated `ModelProto.denormalizer_spec`
 - `ModelProto.denormalizer_spec` (field 5 in `sentencepiece_model.proto`) is now marked `[deprecated = true]` and is no longer applied at runtime.

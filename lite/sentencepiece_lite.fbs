@@ -26,8 +26,8 @@ namespace sentencepiece.lite;
 
 // Corresponds 1-to-1 with `sentencepiece::TrainerSpec::ModelType` in protobuf.
 // Defines the tokenization algorithm used by the model.
-// Note: FlatBuffers (.spm.fb) natively supports UNIGRAM and BPE. WORD and CHAR
-// are rejected by default during conversion; even if allowed via
+// Note: FlatBuffers (.spm.fb) natively supports UNIGRAM, BPE, and MAXMATCH.
+// WORD and CHAR are rejected by default during conversion; even if allowed via
 // `allow_unsupported_model_type`, they fall back to UNIGRAM at runtime in
 // `SentencePieceLiteProcessor`.
 enum ModelType:byte {
@@ -35,6 +35,7 @@ enum ModelType:byte {
   BPE = 2,
   WORD = 3,
   CHAR = 4,
+  MAXMATCH = 5,
 }
 
 // Corresponds 1-to-1 with `sentencepiece::ModelProto::SentencePiece::Type` in
@@ -66,7 +67,7 @@ table ModelProto {
   // Vocabulary token text strings. Corresponds to `ModelProto.pieces.piece`.
   pieces:[string];
 
-  // Float log-probabilities (populated only for UNIGRAM models).
+  // Float piece scores (populated for non-BPE models: UNIGRAM, MAXMATCH, etc.).
   // The size of this array must equal `pieces.length` (`vocab_size`).
   scores:[float];
 
@@ -84,8 +85,9 @@ table ModelProto {
   // Surface representation string for unknown tokens (e.g., " \xe2\x81\x87 ").
   unk_surface:string;
 
-  // Tokenization algorithm specification (UNIGRAM, BPE, WORD, or CHAR; WORD
-  // and CHAR fall back to UNIGRAM in SentencePieceLiteProcessor).
+  // Tokenization algorithm specification (UNIGRAM, BPE, WORD, CHAR, or
+  // MAXMATCH; WORD and CHAR fall back to UNIGRAM in
+  // SentencePieceLiteProcessor).
   model_type:ModelType = UNIGRAM;
 
   // Text normalization specification and rules.

@@ -83,7 +83,17 @@ for (const auto &sp : spt.pieces()) {
 
 ## 3. Detokenizing Text (Decoding)
 
-Call `SentencePieceProcessor::Decode` to reconstruct raw text from a sequence of subword pieces (`absl::Span<const std::string>` or `absl::Span<const absl::string_view>`) or vocabulary IDs (`absl::Span<const int>`). In general, detokenization is the exact inverse of encoding on normalized text: `Decode(Encode(Normalize(input))) == Normalize(input)`.
+Call `SentencePieceProcessor::Decode` to turn a sequence of subword pieces
+(`absl::Span<const std::string>` or `absl::Span<const absl::string_view>`) or
+vocabulary IDs (`absl::Span<const int>`) into text.
+
+`Encode` applies the model's [normalization rules](normalization.md). With
+the default whitespace settings, `Normalize("hello   world")` returns
+`"▁hello▁world"`. Decoding the pieces or IDs from `Encode("hello   world")`
+returns `"hello world"` if the vocabulary covers the input. Decoding
+converts the whitespace markers to spaces and removes the dummy leading
+space. Information lost during normalization cannot be recovered, and an
+unknown token ID decodes to the model's unknown surface.
 
 ```cpp
 std::vector<std::string> pieces = {"▁This", "▁is", "▁a", "▁", "te", "st", "."};
@@ -128,7 +138,7 @@ std::vector<int> ids;
 processor.SampleEncode("This is a test.", -1, 0.2, &ids);
 ```
 
-`SampleEncode` samples directly from the full lattice using inverse temperature `alpha` for Unigram (Gumbel-Max dynamic programming) or dropout probability `alpha` for BPE ([BPE-Dropout](https://arxiv.org/abs/1910.13267)).
+`SampleEncode` samples directly from the full lattice using inverse temperature `alpha` for Unigram (exact lattice-free Backward-Filtering, Forward-Sampling) or dropout probability `alpha` for BPE ([BPE-Dropout](https://arxiv.org/abs/1910.13267)).
 
 ---
 

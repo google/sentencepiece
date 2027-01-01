@@ -10,11 +10,11 @@ While currently implemented as a standalone C++ library, we plan to adopt it as 
 
 ## 2. Core Design Principles & Constraints
 
-*   **Fundamental Operations for Core Functionality**: Provides essential primitives—including Unicode text normalization, raw input byte offset tracking, stochastic subword sampling (Gumbel Unigram & BPE Dropout), byte fallback, and safe boundary detection—enabling callers to construct complete tokenization workflows without heavy library dependencies.
+*   **Fundamental Operations for Core Functionality**: Provides essential primitives—including Unicode text normalization, raw input byte offset tracking, stochastic subword sampling (lattice-free Unigram Backward-Filtering Forward-Sampling & BPE Dropout), byte fallback, and safe boundary detection—enabling callers to construct complete tokenization workflows without heavy library dependencies.
 *   **Compact Footprint (~50 KB Binary Size, < 2k LOC)**: Implemented in under 2,000 lines of C++ code, compiling into a 45 KB static binary (`libsentencepiece_lite.a` stripped). It can be linked into mobile apps, iOS/Android SDKs, edge devices, and memory-constrained embedded systems.
 *   **Minimal Dependencies**: Depends only on the FlatBuffers runtime library and standard C++20 (no runtime dependency on Protobuf or Abseil).
 *   **Zero-Copy Startup**: Maps the FlatBuffers model binary directly into virtual memory (`mmap`). Vocabulary strings, feature scores, and offline Double-Array Trie (`Darts::DoubleArray`) structures are read in-place without heap allocations.
-*   **Throughput**: Double-Array Trie lookups, bigram pre-tokenization, and zero-copy string views deliver up to 29.4x faster encoding (37.3x with token caching) and 9.4x faster decoding compared to the original Protobuf-based runtime.
+*   **Throughput**: Double-Array Trie lookups, bigram pre-tokenization, linear-scan BPE merging for short chunks, and zero-copy string views deliver up to 33.9x faster encoding (42.1x with token caching) and 2.8x faster decoding compared to the original Protobuf-based runtime.
 *   **Amalgamation Support (2-File Standalone Distribution)**: Provides a consolidated 2-file distribution (`dist/sentencepiece_lite.h` and `dist/sentencepiece_lite.cc`) with all dependencies (FlatBuffers runtime and rapidhash) inlined. Drop these 2 files into any C++ project and compile directly with `-std=c++20` without external library linking.
 
 ## 3. Performance Evaluation & Resource Footprint
@@ -27,40 +27,40 @@ We evaluated single-thread encoding speed across **FineWeb2** datasets (5.0 MB E
 
 | Engine | Model | Algorithm | Throughput | Tokens |
 | :--- | :--- | :---: | :---: | :---: |
-| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **LLM-jp-4 (196K)** | **Unigram** | **53.01 MB/s** | 1,189,510 |
-| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **Gemma 3 (256K)** | **BPE** | **52.99 MB/s** | 1,165,287 |
-| **SentencePiece Lite** | **Gemma 3 (256K)** | **BPE** | **41.70 MB/s** | 1,165,287 |
-| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **PLaMo-13B (64K)** | **Unigram** | **30.37 MB/s** | 1,410,864 |
-| **SentencePiece Lite** | **LLM-jp-4 (196K)** | **Unigram** | **23.57 MB/s** | 1,189,510 |
-| **SentencePiece Lite** | **PLaMo-13B (64K)** | **Unigram** | **18.81 MB/s** | 1,410,785 |
+| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **Gemma 3 (256K)** | **BPE** | **65.27 MB/s** | 1,165,287 |
+| **SentencePiece Lite** | **Gemma 3 (256K)** | **BPE** | **52.55 MB/s** | 1,165,287 |
+| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **LLM-jp-4 (196K)** | **Unigram** | **50.98 MB/s** | 1,189,510 |
+| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **PLaMo-13B (64K)** | **Unigram** | **38.25 MB/s** | 1,410,864 |
+| **SentencePiece Lite** | **LLM-jp-4 (196K)** | **Unigram** | **24.52 MB/s** | 1,189,510 |
+| **SentencePiece Lite** | **PLaMo-13B (64K)** | **Unigram** | **22.01 MB/s** | 1,410,864 |
 | **Tiktoken (v0.14.0)** | **o200k_base (200K)** | **BPE** | **18.54 MB/s** | 1,119,612 |
 | **Tiktoken (v0.14.0)** | **Llama 3 (128K)** | **BPE** | **17.96 MB/s** | 1,131,445 |
-| **SentencePiece** | **PLaMo-13B (64K)** | **Unigram** | **17.47 MB/s** | 1,410,782 |
-| **SentencePiece** | **LLM-jp-4 (196K)** | **Unigram** | **15.98 MB/s** | 1,189,431 |
+| **SentencePiece** | **PLaMo-13B (64K)** | **Unigram** | **17.33 MB/s** | 1,410,785 |
+| **SentencePiece** | **LLM-jp-4 (196K)** | **Unigram** | **14.93 MB/s** | 1,189,510 |
 | **Tiktoken (v0.14.0)** | **cl100k_base (100K)** | **BPE** | **12.97 MB/s** | 1,131,809 |
 | **Hugging Face Tokenizers (v0.23.1)** | **Llama 3 (128K)** | **BPE** | **2.16 MB/s** | 1,131,446 |
 | **Hugging Face Tokenizers (v0.23.1)** | **cl100k_base (100K)** | **BPE** | **2.10 MB/s** | 1,131,809 |
 | **Hugging Face Tokenizers (v0.23.1)** | **Gemma 3 (256K)** | **BPE** | **2.04 MB/s** | 1,165,288* |
 | **Hugging Face Tokenizers (v0.23.1)** | **PLaMo-13B (64K)** | **Unigram** | **1.71 MB/s** | 2,426,835 |
+| **SentencePiece** | **Gemma 3 (256K)** | **BPE** | **1.55 MB/s** | 1,165,287 |
 | **Hugging Face Tokenizers (v0.23.1)** | **LLM-jp-4 (196K)** | **Unigram** | **1.49 MB/s** | 1,189,542 |
-| **SentencePiece** | **Gemma 3 (256K)** | **BPE** | **1.42 MB/s** | 1,165,287 |
 
 #### (2) FineWeb2 Japanese Corpus (5.0 MB)
 
 | Engine | Model | Algorithm | Throughput | Tokens |
 | :--- | :--- | :---: | :---: | :---: |
-| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **Gemma 3 (256K)** | **BPE** | **35.55 MB/s** | 1,040,163 |
-| **SentencePiece Lite** | **PLaMo-13B (64K)** | **Unigram** | **33.53 MB/s** | 1,005,446 |
-| **SentencePiece Lite** | **Gemma 3 (256K)** | **BPE** | **31.84 MB/s** | 1,040,163 |
-| **SentencePiece Lite** | **LLM-jp-4 (196K)** | **Unigram** | **31.80 MB/s** | 816,214 |
-| **SentencePiece** | **PLaMo-13B (64K)** | **Unigram** | **29.87 MB/s** | 1,005,432 |
-| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **PLaMo-13B (64K)** | **Unigram** | **29.18 MB/s** | 1,005,449 |
-| **SentencePiece** | **LLM-jp-4 (196K)** | **Unigram** | **26.06 MB/s** | 816,125 |
-| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **LLM-jp-4 (196K)** | **Unigram** | **24.32 MB/s** | 816,214 |
+| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **Gemma 3 (256K)** | **BPE** | **38.22 MB/s** | 1,040,163 |
+| **SentencePiece Lite** | **PLaMo-13B (64K)** | **Unigram** | **37.57 MB/s** | 1,005,449 |
+| **SentencePiece Lite** | **Gemma 3 (256K)** | **BPE** | **34.55 MB/s** | 1,040,163 |
+| **SentencePiece Lite** | **LLM-jp-4 (196K)** | **Unigram** | **33.47 MB/s** | 816,214 |
+| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **PLaMo-13B (64K)** | **Unigram** | **30.85 MB/s** | 1,005,449 |
+| **SentencePiece** | **PLaMo-13B (64K)** | **Unigram** | **30.73 MB/s** | 1,005,446 |
+| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **LLM-jp-4 (196K)** | **Unigram** | **26.12 MB/s** | 816,214 |
+| **SentencePiece** | **LLM-jp-4 (196K)** | **Unigram** | **26.12 MB/s** | 816,214 |
 | **Tiktoken (v0.14.0)** | **Llama 3 (128K)** | **BPE** | **10.97 MB/s** | 1,283,796 |
 | **Tiktoken (v0.14.0)** | **cl100k_base (100K)** | **BPE** | **10.41 MB/s** | 1,916,377 |
+| **SentencePiece** | **Gemma 3 (256K)** | **BPE** | **10.36 MB/s** | 1,040,163 |
 | **Tiktoken (v0.14.0)** | **o200k_base (200K)** | **BPE** | **10.35 MB/s** | 1,381,640 |
-| **SentencePiece** | **Gemma 3 (256K)** | **BPE** | **9.15 MB/s** | 1,040,163 |
 | **Hugging Face Tokenizers (v0.23.1)** | **Gemma 3 (256K)** | **BPE** | **3.11 MB/s** | 1,040,163* |
 | **Hugging Face Tokenizers (v0.23.1)** | **PLaMo-13B (64K)** | **Unigram** | **2.57 MB/s** | 1,003,605 |
 | **Hugging Face Tokenizers (v0.23.1)** | **Llama 3 (128K)** | **BPE** | **2.13 MB/s** | 1,283,797 |
@@ -71,18 +71,18 @@ We evaluated single-thread encoding speed across **FineWeb2** datasets (5.0 MB E
 
 | Engine | Model | Algorithm | Throughput | Tokens |
 | :--- | :--- | :---: | :---: | :---: |
-| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **LLM-jp-4 (196K)** | **Unigram** | **47.78 MB/s** | 3,056,263 |
-| **SentencePiece Lite** | **LLM-jp-4 (196K)** | **Unigram** | **40.95 MB/s** | 3,056,184 |
-| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **PLaMo-13B (64K)** | **Unigram** | **31.97 MB/s** | 4,617,972 |
-| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **Gemma 3 (256K)** | **BPE** | **31.88 MB/s** | 1,749,723 |
-| **SentencePiece Lite** | **PLaMo-13B (64K)** | **Unigram** | **28.37 MB/s** | 4,617,992 |
-| **SentencePiece Lite** | **Gemma 3 (256K)** | **BPE** | **26.50 MB/s** | 1,749,723 |
-| **SentencePiece** | **LLM-jp-4 (196K)** | **Unigram** | **25.83 MB/s** | 3,055,825 |
-| **SentencePiece** | **PLaMo-13B (64K)** | **Unigram** | **24.92 MB/s** | 4,617,377 |
+| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **LLM-jp-4 (196K)** | **Unigram** | **49.13 MB/s** | 3,056,263 |
+| **SentencePiece Lite** | **LLM-jp-4 (196K)** | **Unigram** | **43.64 MB/s** | 3,056,263 |
+| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **Gemma 3 (256K)** | **BPE** | **37.27 MB/s** | 1,749,723 |
+| [**SentencePiece Lite (Cached)**](#64-token-caching-cachedsentencepiecelite) | **PLaMo-13B (64K)** | **Unigram** | **37.09 MB/s** | 4,617,972 |
+| **SentencePiece Lite** | **PLaMo-13B (64K)** | **Unigram** | **33.96 MB/s** | 4,617,972 |
+| **SentencePiece Lite** | **Gemma 3 (256K)** | **BPE** | **32.02 MB/s** | 1,749,723 |
+| **SentencePiece** | **PLaMo-13B (64K)** | **Unigram** | **25.19 MB/s** | 4,617,992 |
+| **SentencePiece** | **LLM-jp-4 (196K)** | **Unigram** | **24.99 MB/s** | 3,056,184 |
 | **Tiktoken (v0.14.0)** | **Llama 3 (128K)** | **BPE** | **13.45 MB/s** | 2,018,277 |
 | **Tiktoken (v0.14.0)** | **o200k_base (200K)** | **BPE** | **12.99 MB/s** | 1,818,536 |
 | **Tiktoken (v0.14.0)** | **cl100k_base (100K)** | **BPE** | **10.52 MB/s** | 2,858,926 |
-| **SentencePiece** | **Gemma 3 (256K)** | **BPE** | **2.64 MB/s** | 1,749,723 |
+| **SentencePiece** | **Gemma 3 (256K)** | **BPE** | **2.94 MB/s** | 1,749,723 |
 | **Hugging Face Tokenizers (v0.23.1)** | **Gemma 3 (256K)** | **BPE** | **2.29 MB/s** | 1,749,724* |
 | **Hugging Face Tokenizers (v0.23.1)** | **Llama 3 (128K)** | **BPE** | **1.84 MB/s** | 2,018,278 |
 | **Hugging Face Tokenizers (v0.23.1)** | **PLaMo-13B (64K)** | **Unigram** | **1.81 MB/s** | 3,611,833 |
@@ -330,10 +330,10 @@ For workloads involving repeated phrases, common words, or batch inference pipel
 sentencepiece::lite::SentencePieceLiteProcessor processor(model_view);
 
 // 2. Tokenize text using a thread-local token cache.
-// Thread-Local Multi-Model Partitioning: TokenCache mixes the processor's memory
-// address into its hash seed. A single thread_local TokenCache instance can therefore
-// be safely shared across different SentencePieceLiteProcessor models within the same
-// thread without key collisions or cache contamination.
+// Thread-Local Multi-Model Partitioning: TokenCache mixes the processor's unique
+// per-instance ID into its hash seed. A single thread_local TokenCache instance
+// can therefore be safely shared across different SentencePieceLiteProcessor
+// models within the same thread without key collisions or cache contamination.
 void TokenizeWorker(const sentencepiece::lite::SentencePieceLiteProcessor& processor,
                     std::string_view text) {
   // 64-byte L1 cacheline-aligned 2-way set-associative cache (default: 1 MB, 32,768 slots)
@@ -344,6 +344,75 @@ void TokenizeWorker(const sentencepiece::lite::SentencePieceLiteProcessor& proce
       sentencepiece::lite::CachedSentencePieceLite::Encode(processor, cache, text, &ids);
   if (status == sentencepiece::lite::StatusCode::kOk) {
     // Process token sequence...
+  }
+}
+```
+
+#### Bounding Memory Usage Across Many Threads
+
+Using a plain `thread_local TokenCache` is the simplest approach, but in applications that spawn many concurrent threads, per-thread caches (1 MB each by default for `Capacity::kMedium`) can put significant pressure on memory. To enforce an upper bound on total cache memory, wrap cache acquisition in a helper class such as `BoundedTokenCache` below: it creates at most `max_caches` per-thread caches at a time, returns `nullptr` once the limit is reached so callers can fall back to uncached `SentencePieceLiteProcessor::Encode()`, and frees the slot when a thread exits so new or previously rejected threads can acquire a cache.
+
+Note that this is a minimal reference implementation (for example, it shares a single process-wide limit, assumes `max_caches` and `capacity` stay consistent across calls, and omits rollback of `active` on `std::bad_alloc` in exception-enabled builds). Because `CachedSentencePieceLite` partitions cache keys by `processor.instance_id()`, a single process-wide pool is safe to share across multiple `SentencePieceLiteProcessor` instances; if you need independent limits, separate them with a tag template parameter (or adjust the helper for your application's lifecycle).
+
+```cpp
+#include <atomic>
+#include <cstddef>
+#include <memory>
+#include <string_view>
+#include <vector>
+
+#include "cached_sentencepiece_lite.h"
+#include "sentencepiece_lite.h"
+
+namespace {
+
+using ::sentencepiece::lite::CachedSentencePieceLite;
+using ::sentencepiece::lite::SentencePieceLiteProcessor;
+using ::sentencepiece::lite::TokenCache;
+
+// Minimal process-wide helper that caps the number of live thread-local
+// TokenCache instances at `max_caches`.
+class BoundedTokenCache {
+ public:
+  static TokenCache* Get(
+      size_t max_caches,
+      TokenCache::Capacity capacity = TokenCache::Capacity::kMedium) {
+    static std::atomic<size_t> active{0};
+    struct Slot {
+      std::unique_ptr<TokenCache> cache;
+      ~Slot() {
+        if (cache) {
+          cache.reset();  // Free memory before releasing the slot.
+          active.fetch_sub(1, std::memory_order_release);
+        }
+      }
+    };
+
+    thread_local Slot slot;
+    if (slot.cache) return slot.cache.get();
+
+    size_t n = active.load(std::memory_order_acquire);
+    while (n < max_caches) {
+      if (active.compare_exchange_weak(n, n + 1, std::memory_order_acq_rel,
+                                       std::memory_order_acquire)) {
+        slot.cache = std::make_unique<TokenCache>(capacity);
+        return slot.cache.get();
+      }
+    }
+    return nullptr;
+  }
+};
+
+}  // namespace
+
+void TokenizeWorker(const SentencePieceLiteProcessor& processor,
+                    std::string_view text) {
+  std::vector<int> ids;
+  if (TokenCache* cache = BoundedTokenCache::Get(/*max_caches=*/32);
+      cache != nullptr) {
+    CachedSentencePieceLite::Encode(processor, *cache, text, &ids);
+  } else {
+    processor.Encode(text, &ids);  // Fallback when the cache limit is reached.
   }
 }
 ```

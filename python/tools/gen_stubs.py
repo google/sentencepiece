@@ -50,12 +50,14 @@ HEADER = '''\
 # Do not edit by hand. To update it after changing the public Python API,
 # rebuild the package and run:
 #     python tools/gen_stubs.py --output src/sentencepiece/__init__.pyi
+import os
 from typing import Any, IO, Literal, Sequence, overload
 
 __version__: str
 
 _OutType = type[int] | type[str] | type[bytes] | Literal["serialized_proto", "proto", "numpy", "offset_mapping"]
 _DecodeOutType = type[str] | type[bytes] | Literal["serialized_proto", "proto", "offset_mapping"]
+_StrOrBytesPath = str | bytes | os.PathLike[str] | os.PathLike[bytes]
 '''
 
 # Names re-exported / leaked at module scope that are not part of the API.
@@ -77,7 +79,7 @@ CLASS_ORDER = [
 
 # Reusable signature fragments (everything after the method name).
 _SPP_INIT = (
-    "(self, model_file: str | None = ..., model_proto: bytes | None = ..., "
+    "(self, model_file: _StrOrBytesPath | None = ..., model_proto: bytes | None = ..., "
     "model_flatbuffer: bytes | None = ..., model_flatbuffer_view: Any = ..., "
     "return_type: _OutType | None = ..., add_bos: bool = ..., add_eos: bool = ..., "
     "reverse: bool = ..., emit_unk_piece: bool = ..., enable_sampling: bool = ..., "
@@ -135,9 +137,9 @@ _DECODE_IDS_PROTO = (
     "(self, input: int | Sequence[int] | Sequence[Sequence[int]], **kwargs: Any) -> Any"
 )
 _NORMALIZER_INIT = (
-    "(self, model_file: str | None = ..., model_proto: bytes | None = ..., "
+    "(self, model_file: _StrOrBytesPath | None = ..., model_proto: bytes | None = ..., "
     "normalizer_spec: bytes | None = ..., "
-    "rule_tsv: str | None = ..., rule_name: str | None = ..., "
+    "rule_tsv: _StrOrBytesPath | None = ..., rule_name: str | None = ..., "
     "norm_map: Sequence[tuple[str, str]] | None = ..., "
     "add_dummy_prefix: bool | None = ..., "
     "escape_whitespaces: bool | None = ..., remove_extra_whitespaces: bool | None = ...) -> None"
@@ -151,10 +153,10 @@ METHOD_SIGS = {
     "SentencePieceProcessor": {
         "__init__": _SPP_INIT,
         "Load": (
-            "(self, model_file: str | None = ..., model_proto: bytes | None = ..., "
+            "(self, model_file: _StrOrBytesPath | None = ..., model_proto: bytes | None = ..., "
             "model_flatbuffer: bytes | None = ..., model_flatbuffer_view: Any = ...) -> bool"
         ),
-        "LoadFromFile": "(self, arg: str) -> bool",
+        "LoadFromFile": "(self, filename: _StrOrBytesPath) -> bool",
         "LoadFromSerializedProto": "(self, serialized: bytes) -> bool",
         "LoadFromSerializedFlatbuffer": "(self, serialized: bytes) -> bool",
         "LoadFromFlatbufferView": "(self, buffer: Any) -> bool",
@@ -233,7 +235,7 @@ METHOD_SIGS = {
         "DecodePiecesAsProto": _DECODE_PIECES_PROTO,
         "DecodeIdsAsProto": _DECODE_IDS_PROTO,
 
-        "from_file": "(cls, model_file: str, return_type: _OutType | None = ..., **kwargs: Any) -> SentencePieceProcessor",
+        "from_file": "(cls, model_file: _StrOrBytesPath, return_type: _OutType | None = ..., **kwargs: Any) -> SentencePieceProcessor",
         "from_proto": "(cls, model_proto: bytes, return_type: _OutType | None = ..., **kwargs: Any) -> SentencePieceProcessor",
         "from_flatbuffer": "(cls, model_flatbuffer: bytes, return_type: _OutType | None = ..., **kwargs: Any) -> SentencePieceProcessor",
         "from_flatbuffer_view": "(cls, model_flatbuffer_view: Any, return_type: _OutType | None = ..., **kwargs: Any) -> SentencePieceProcessor",
@@ -272,8 +274,8 @@ STATIC_METHODS = {("SentencePieceTrainer", "Train")}
 # Module-level free functions.
 FUNCTION_SIGS = {
     "ConvertToFlatbuffer": (
-        "(model_file: str | None = ..., model_proto: Any | bytes | None = ..., "
-        "serialized_model_proto: bytes | None = ..., output_file: str | None = ..., "
+        "(model_file: _StrOrBytesPath | None = ..., model_proto: Any | bytes | None = ..., "
+        "serialized_model_proto: bytes | None = ..., output_file: _StrOrBytesPath | None = ..., "
         "skip_char_bigrams: bool = ..., treat_null_byte_as_unused: bool = ..., "
         "allow_unsupported_model_type: bool = ...) -> bytes | None"
     ),

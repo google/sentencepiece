@@ -1,5 +1,4 @@
 import os
-import sys
 import csv
 import io
 import importlib.resources
@@ -133,6 +132,15 @@ set_min_log_level = SetMinLogLevel
 set_data_dir = SetDataDir
 
 
+def _serialize(proto):
+    """Returns a serialized proto: bytes, or bytes made from a bytes-like object."""
+    if hasattr(proto, 'SerializeToString'):
+        return proto.SerializeToString()
+    if isinstance(proto, (bytearray, memoryview)):
+        return bytes(proto)
+    return proto
+
+
 def ConvertToFlatbuffer(
     model_file=None,
     model_proto=None,
@@ -176,16 +184,13 @@ def ConvertToFlatbuffer(
         )
 
     if model_proto is not None:
-        if hasattr(model_proto, 'SerializeToString'):
-            serialized = model_proto.SerializeToString()
-        elif isinstance(model_proto, bytes):
-            serialized = model_proto
-        else:
+        serialized = _serialize(model_proto)
+        if not isinstance(serialized, bytes):
             raise TypeError('model_proto must be a ModelProto object or bytes.')
     else:
-        if not isinstance(serialized_model_proto, bytes):
+        serialized = _serialize(serialized_model_proto)
+        if not isinstance(serialized, bytes):
             raise TypeError('serialized_model_proto must be bytes.')
-        serialized = serialized_model_proto
 
     return _sentencepiece._ConvertSerializedProtoToFlatbuffer(
         serialized,
@@ -355,7 +360,9 @@ class SentencePieceProcessor:
 
     def LoadFromFile(self, filename):
         try:
-            result = self._processor.LoadFromFile(filename)
+            result = self._processor.LoadFromFile(
+                os.fsdecode(os.fspath(filename))
+            )
         except TypeError:
             raise
         except BaseException:
@@ -365,8 +372,7 @@ class SentencePieceProcessor:
         return result
 
     def LoadFromSerializedProto(self, serialized):
-        if hasattr(serialized, 'SerializeToString'):
-            serialized = serialized.SerializeToString()
+        serialized = _serialize(serialized)
         try:
             result = self._processor.LoadFromSerializedProto(serialized)
         except TypeError:
@@ -461,7 +467,9 @@ class SentencePieceProcessor:
         if num_threads is None or not isinstance(num_threads, int):
             raise TypeError('num_threads must be int')
 
-        is_batch = isinstance(input, list)
+        is_batch = isinstance(input, (list, tuple))
+        if is_batch and isinstance(input, tuple):
+            input = list(input)
 
         # Dispatch to C++ method
         methods = _ENCODE_DISPATCH.get(is_batch)
@@ -489,7 +497,7 @@ class SentencePieceProcessor:
             if return_bytes is None:
                 # Default to matching input type
                 return_bytes_val = isinstance(input, bytes) or bool(
-                    isinstance(input, list) and input and isinstance(input[0], bytes)
+                    isinstance(input, (list, tuple)) and input and isinstance(input[0], bytes)
                 )
             else:
                 return_bytes_val = return_bytes
@@ -588,7 +596,7 @@ class SentencePieceProcessor:
                     text, nbest_size, add_bos, add_eos, reverse)
                 return [np.frombuffer(buf, dtype=np.int32) for buf in raw_buffers]
 
-            if isinstance(input, list):
+            if isinstance(input, (list, tuple)):
                 return [_encode_np(n) for n in input]
             return _encode_np(input)
 
@@ -609,7 +617,7 @@ class SentencePieceProcessor:
                 return _to_nbest_spt(serialized)
             raise ValueError('unknown return_type={}'.format(return_type))
 
-        if isinstance(input, list):
+        if isinstance(input, (list, tuple)):
             return [_encode(n) for n in input]
         return _encode(input)
 
@@ -686,7 +694,7 @@ class SentencePieceProcessor:
                     text, chunk_len, num_threads, thread_pool, add_bos, add_eos, reverse)
                 return np.frombuffer(buf, dtype=np.int32)
 
-            if isinstance(input, list):
+            if isinstance(input, (list, tuple)):
                 return [_encode_np(n) for n in input]
             return _encode_np(input)
 
@@ -707,7 +715,7 @@ class SentencePieceProcessor:
                 return _to_spt(serialized)
             raise ValueError('unknown return_type={}'.format(return_type))
 
-        if isinstance(input, list):
+        if isinstance(input, (list, tuple)):
             return [_encode(n) for n in input]
         return _encode(input)
 
@@ -818,7 +826,7 @@ class SentencePieceProcessor:
         return self.Decode(input=input, return_type='proto', **kwargs)
 
     def Normalize(self, input, with_offsets=None):
-        if isinstance(input, list):
+        if isinstance(input, (list, tuple)):
             if with_offsets:
                 return [self._processor._NormalizeWithOffsets(x) for x in input]
             return [self._processor._Normalize(x) for x in input]
@@ -900,7 +908,10 @@ class _LogStream:
     def __init__(self, ostream=None):
         self.ostream = ostream
         if self.ostream is not None:
-            self.orig_stream_fileno = sys.stderr.fileno()
+            # The C++ code logs to file descriptor 2. Do not ask sys.stderr for
+            # it: Jupyter and pytest replace sys.stderr, and the fileno() of the
+            # replacement raises or returns another descriptor.
+            self.orig_stream_fileno = 2
 
     def __enter__(self):
         if self.ostream is not None:
@@ -922,7 +933,13 @@ class _LogStream:
 class SentencePieceTrainer:
     @staticmethod
     def _Train(arg=None, **kwargs):
-        if arg is not None and isinstance(arg, str):
+        if arg is not None:
+            if not isinstance(arg, str):
+                raise TypeError(f'arg must be a str, got {type(arg).__name__}')
+            if kwargs:
+                raise ValueError(
+                    'keyword arguments cannot be combined with an argument string: '
+                    + ', '.join(kwargs))
             return _sentencepiece.SentencePieceTrainer._TrainFromString(arg)
 
         def _encode(value):
@@ -989,17 +1006,14 @@ class SentencePieceNormalizer:
         self._normalizer = _sentencepiece.SentencePieceNormalizer()
 
         if model_file:
-            self._normalizer.LoadFromFile(model_file)
+            self._normalizer.LoadFromFile(os.fsdecode(os.fspath(model_file)))
         elif model_proto:
-            if hasattr(model_proto, 'SerializeToString'):
-                model_proto = model_proto.SerializeToString()
-            self._normalizer.LoadFromSerializedProto(model_proto)
+            self._normalizer.LoadFromSerializedProto(_serialize(model_proto))
         elif normalizer_spec:
-            if hasattr(normalizer_spec, 'SerializeToString'):
-                normalizer_spec = normalizer_spec.SerializeToString()
-            self._normalizer.LoadFromSerializedNormalizerSpec(normalizer_spec)
+            self._normalizer.LoadFromSerializedNormalizerSpec(
+                _serialize(normalizer_spec))
         elif rule_tsv:
-            self._normalizer.LoadFromRuleTSV(rule_tsv)
+            self._normalizer.LoadFromRuleTSV(os.fsdecode(os.fspath(rule_tsv)))
         elif rule_name:
             self._normalizer.LoadFromRuleName(rule_name)
         elif norm_map:
@@ -1027,7 +1041,7 @@ class SentencePieceNormalizer:
         return self._normalizer.serialized_normalizer_spec()
 
     def Normalize(self, input, with_offsets=None):
-        if isinstance(input, list):
+        if isinstance(input, (list, tuple)):
             if with_offsets:
                 return [self._normalizer._NormalizeWithOffsets(x) for x in input]
             return [self._normalizer._Normalize(x) for x in input]

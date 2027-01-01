@@ -239,11 +239,11 @@ class SentencePieceProcessor {
   // both Unigram and BPE; sampling always draws directly from the full lattice
   // (equivalent to `nbest_size = -1` in 0.2.x).
   // - Unigram (--model_type=unigram):
-  // Samples one segmentation from the full lattice using Gumbel-Max dynamic
-  // programming with smoothing parameter `alpha` (inverse temperature). The
-  // best segmentation (Viterbi segmentation) is more likely sampled when
-  // setting larger `alpha`. When `alpha` is 0.0, one segmentation is uniformly
-  // sampled from the lattice.
+  // Samples one segmentation from the full lattice with probability
+  // proportional to `P(S)^alpha` using lattice-free Backward-Filtering,
+  // Forward-Sampling with inverse temperature `alpha`. The best segmentation
+  // (Viterbi segmentation) is more likely sampled when setting larger `alpha`.
+  // When `alpha` is 0.0, returns the deterministic Viterbi segmentation.
   //
   // - BPE (--model_type=bpe):
   // `alpha`: The dropout probability `p` of bpe merge operations in

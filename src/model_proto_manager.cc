@@ -165,6 +165,11 @@ void ModelProtoManager::MaybeRewriteModelProto(ModelProto* model_proto,
       (!model_proto->has_trainer_spec() && unk_id != 0)) {
     model_proto->mutable_trainer_spec()->set_unk_id(unk_id);
   }
+
+  // In 0.3.0, denormalizer_spec is deprecated and ignored during Decode
+  // (ValidateModel already logged a warning), while lite::ToFlatbuffer rejects
+  // non-empty denormalizer_spec.
+  model_proto->clear_denormalizer_spec();
 }
 
 void ModelProtoManager::PopulateMinScore() {

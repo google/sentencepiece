@@ -17,8 +17,8 @@
 
 // The SentencePiece Lite Runtime is a lightweight, dependency-free C++ library
 // that executes tokenization directly on FlatBuffers model binaries (.spm.fb).
-// It supports Unigram and BPE tokenization, byte fallback, and full text
-// normalization.
+// It supports Unigram, BPE, and MaxMatch tokenization, byte fallback, and full
+// text normalization.
 //
 // Key Design Highlights:
 // * Zero Dependencies: Depends only on FlatBuffers and standard C++20.
@@ -44,9 +44,13 @@
 // 5. Simplicity & Cleanliness: Avoid over-engineering, and keep the codebase
 //    clean, concise, and simple.
 
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -90,6 +94,11 @@ class Span {
   Span(T (&array)[N])  // NOLINT(google-explicit-constructor)
       : data_(array), size_(N) {}
 
+  template <typename U = T, typename = std::enable_if_t<std::is_const_v<U> > >
+  Span(std::initializer_list<std::remove_const_t<T> >
+           init) noexcept  // NOLINT(google-explicit-constructor)
+      : Span(init.begin(), init.size()) {}
+
   template <typename Container,
             typename = decltype(std::declval<Container&>().data())>
   Span(Container& c)  // NOLINT(google-explicit-constructor)
@@ -100,7 +109,8 @@ class Span {
   Span(const Container& c)  // NOLINT(google-explicit-constructor)
       : data_(c.data()), size_(c.size()) {}
 
-  template <typename Container,
+  template <typename Container, typename U = T,
+            typename = std::enable_if_t<!std::is_const_v<U> >,
             typename = decltype(std::declval<const Container&>().data())>
   Span(const Container&& c) = delete;
 
@@ -130,11 +140,15 @@ class FunctionRef<ReturnType(Args...)> {
             typename = std::enable_if_t<
                 !std::is_same_v<std::decay_t<Callable>, FunctionRef> &&
                 std::is_invocable_r_v<ReturnType, Callable, Args...> > >
-  constexpr FunctionRef(Callable&& callable) noexcept
-      : callable_ptr_(reinterpret_cast<intptr_t>(&callable)),
+  FunctionRef(Callable&& callable) noexcept
+      : callable_ptr_(reinterpret_cast<intptr_t>(std::addressof(callable))),
         invoker_([](intptr_t ptr, Args... args) -> ReturnType {
-          return (*reinterpret_cast<std::add_pointer_t<Callable> >(ptr))(
-              std::forward<Args>(args)...);
+          auto& fn = *reinterpret_cast<std::add_pointer_t<Callable> >(ptr);
+          if constexpr (std::is_void_v<ReturnType>) {
+            fn(std::forward<Args>(args)...);
+          } else {
+            return fn(std::forward<Args>(args)...);
+          }
         }) {}
 
   ReturnType operator()(Args... args) const {
@@ -149,8 +163,8 @@ class FunctionRef<ReturnType(Args...)> {
 
 class Model;
 
-// Main tokenization runtime processor executing Unigram and BPE tokenization
-// on FlatBuffers model binaries (.spm.fb).
+// Main tokenization runtime processor executing Unigram, BPE, and MaxMatch
+// tokenization on FlatBuffers model binaries (.spm.fb).
 class SentencePieceLiteProcessor {
  public:
   SentencePieceLiteProcessor() = delete;
@@ -168,10 +182,14 @@ class SentencePieceLiteProcessor {
   // Returns the status of the model loading/initialization.
   StatusCode status() const;
 
+  // Returns a unique non-zero per-instance ID for cache-key partitioning, or 0
+  // if no model is loaded.
+  uint64_t instance_id() const;
+
   // Normalizes text using model rules. If not nullptr, `(*offset)[x]` stores
-  // the byte index in `input` corresponding to `output[x]` (with a sentinel at
-  // `output->size()`). If `output` is empty (e.g. empty or whitespace-only
-  // input), `offset` is also empty and has no sentinel.
+  // the byte index in `input` corresponding to `output[x]`, followed by a
+  // trailing sentinel (omitted only when `input` is empty or stripped to empty
+  // by `remove_extra_whitespaces`).
   StatusCode Normalize(std::string_view input, std::string* output,
                        std::vector<size_t>* offset = nullptr) const;
 
@@ -200,19 +218,22 @@ class SentencePieceLiteProcessor {
   // mode is active across all non-negative `alpha` (>= 0.0) values:
   //
   // - Unigram (--model_type=unigram):
-  //   `alpha`: Temperature noise scale controlling the magnitude of Gumbel
-  //   perturbations (`score + alpha * Gumbel()`) where each segmentation `S`
-  //   is sampled proportional to `P(S)^alpha` (Kudo, 2018,
-  //   https://arxiv.org/abs/1804.10959). While the original Kudo (2018) paper
-  //   uses Forward-Filtering and Backward-Sampling (FFBS), this lightweight
-  //   runtime adopts the simpler Gumbel-Max/Softmax trick during Viterbi
-  //   search, yielding theoretically identical stochastic behavior.
-  //   * `alpha` == 0.0: Zero noise addition (`score + 0`), returning the best
-  //     deterministic Viterbi segmentation.
-  //   * `alpha` == 1.0: Corresponds to standard Gibbs posterior sampling
-  //     without smoothing or sharpening.
-  //   * `alpha` > 0.0: Larger `alpha` yields more diverse subword variations.
-  //     Empirically recommended values are around 0.1 to 0.2 (Kudo, 2018).
+  //   `alpha`: Inverse temperature. Each segmentation `S` is sampled with
+  //   probability proportional to `P(S)^alpha` (Kudo, 2018,
+  //   https://arxiv.org/abs/1804.10959) via lattice-free Backward-Filtering,
+  //   Forward-Sampling over the full segmentation DAG in O(N) memory,
+  //   mathematically equivalent to Forward-Filtering and Backward-Sampling
+  //   (FFBS).
+  //   * `alpha` == 0.0: Returns the best deterministic Viterbi segmentation
+  //     without invoking `uniform_sampler`.
+  //   * `alpha` == 1.0: Samples from the model's unsmoothed posterior without
+  //     sharpening or flattening.
+  //   * Smaller `alpha` (> 0.0) flattens the distribution and yields more
+  //     diverse subword variations; larger `alpha` sharpens toward
+  //     deterministic Viterbi. Empirically recommended values are around 0.1
+  //     to 0.2 (Kudo, 2018).
+  //   * `USER_DEFINED` symbols are isolated via longest-prefix matching and
+  //     never split during sampling.
   //
   // - BPE (--model_type=bpe):
   //   `alpha`: The dropout probability `p` in [0.0, 1.0] of BPE merge
@@ -222,6 +243,16 @@ class SentencePieceLiteProcessor {
   //     Empirically recommended values are around 0.1 (Provilkov et al., 2020).
   //   * `alpha` >= 1.0: All merges are dropped, yielding character/base-symbol
   //     segmentation.
+  //
+  // - MaxMatch (--model_type=maxmatch):
+  //   `alpha`: The dropout probability in [0.0, 1.0] of matching longer
+  //   pieces (MaxMatch-Dropout).
+  //   * `alpha` == 0.0: Zero dropout, returning deterministic greedy longest
+  //     match.
+  //   * `alpha` in (0.0, 1.0): Drops longer matches with probability `alpha`,
+  //     falling back to shorter candidate pieces or characters.
+  //   * `alpha` >= 1.0: All non-shortest matches are dropped, yielding
+  //     character/base-symbol segmentation.
   //
   // `alpha` must be non-negative (`alpha` >= 0.0). `uniform_sampler` generates
   // uniform reals in [0.0, 1.0). `pieces` stores string views into `normalized`
@@ -256,7 +287,8 @@ class SentencePieceLiteProcessor {
   int PieceToId(std::string_view piece) const;
 
   // Returns the string piece corresponding to the given ID.
-  // Returns "<unk>" if the ID is out of bounds or if no model is loaded.
+  // Returns the model's `unk_piece` if the ID is out of bounds, or "<unk>" if
+  // no model is loaded or `unk_id()` is -1.
   std::string_view IdToPiece(int id) const;
 
   // Returns the score of the given ID.
@@ -290,8 +322,9 @@ class SentencePieceLiteProcessor {
   // Returns -1 if the ID is out of bounds or if no model is loaded.
   int piece_type(int id) const;
 
-  // For testing/internal usage only.
-  void SetScoreResetThresholdForTesting(float threshold);
+  // For testing only: lowers the BPE linear-scan agenda threshold (0 forces
+  // the heap agenda for every chunk).
+  void SetLinearMergeMaxSymbolsForTesting(size_t max_symbols);
 
  private:
   std::shared_ptr<std::string> shared_buffer_;

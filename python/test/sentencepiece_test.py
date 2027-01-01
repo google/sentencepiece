@@ -21,8 +21,10 @@ import gc
 import glob
 import io
 import os
+import pathlib
 import pickle
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -115,6 +117,68 @@ class TestSentencepieceProcessor(unittest.TestCase):
     for i in range(self.sp_.get_piece_size()):
       piece = self.sp_.id_to_piece(i)
       self.assertEqual(i, self.sp_.piece_to_id(piece))
+
+  def test_load_path_like(self):
+    model_file = pathlib.Path(HERE) / 'botchan_en_unigram_1000.model'
+    expected = self.sp_.encode('Hello world.')
+
+    sp = spm.SentencePieceProcessor(model_file=model_file)
+    self.assertEqual(expected, sp.encode('Hello world.'))
+    sp = spm.SentencePieceProcessor.from_file(model_file)
+    self.assertEqual(expected, sp.encode('Hello world.'))
+    sp = spm.SentencePieceProcessor()
+    self.assertTrue(sp.Load(model_file=model_file))
+    self.assertTrue(sp.LoadFromFile(model_file))
+    self.assertEqual(expected, sp.encode('Hello world.'))
+
+  def test_load_bytes_like(self):
+    proto = self.sp_.serialized_model_proto()
+    expected = self.sp_.encode('Hello world.')
+
+    for model_proto in (bytearray(proto), memoryview(proto)):
+      sp = spm.SentencePieceProcessor(model_proto=model_proto)
+      self.assertEqual(expected, sp.encode('Hello world.'))
+      sp = spm.SentencePieceProcessor.from_proto(model_proto)
+      self.assertEqual(expected, sp.encode('Hello world.'))
+      sp = spm.SentencePieceProcessor()
+      self.assertTrue(sp.Load(model_proto=model_proto))
+      self.assertTrue(sp.LoadFromSerializedProto(model_proto))
+      self.assertEqual(expected, sp.encode('Hello world.'))
+
+  def test_tuple_is_a_batch(self):
+    texts = ['Hello world.', 'This is a test']
+    for method in ('encode', 'encode_as_pieces', 'encode_as_ids'):
+      self.assertEqual(
+          getattr(self.sp_, method)(texts), getattr(self.sp_, method)(tuple(texts)))
+    self.assertEqual(
+        self.sp_.encode(texts, out_type=str, add_bos=True),
+        self.sp_.encode(tuple(texts), out_type=str, add_bos=True))
+    self.assertEqual(
+        self.sp_.nbest_encode(texts, nbest_size=2),
+        self.sp_.nbest_encode(tuple(texts), nbest_size=2))
+    self.assertEqual(
+        self.sp_.encode(['Hello'.encode()], out_type='offset_mapping'),
+        self.sp_.encode(('Hello'.encode(),), out_type='offset_mapping'))
+    normalizer = spm.SentencePieceNormalizer(
+        model_proto=self.sp_.serialized_model_proto())
+    self.assertEqual(
+        normalizer.normalize(['a  b', ' c']), normalizer.normalize(('a  b', ' c')))
+    self.assertEqual(
+        self.sp_.normalize(['a  b', ' c']), self.sp_.normalize(('a  b', ' c')))
+
+  def test_normalizer_and_flatbuffer_bytes_like(self):
+    proto = self.sp_.serialized_model_proto()
+    expected = spm.SentencePieceNormalizer(model_proto=proto).normalize(' a  b ')
+
+    for model_proto in (bytearray(proto), memoryview(proto)):
+      normalizer = spm.SentencePieceNormalizer(model_proto=model_proto)
+      self.assertEqual(expected, normalizer.normalize(' a  b '))
+      self.assertEqual(
+          spm.ConvertToFlatbuffer(model_proto=proto),
+          spm.ConvertToFlatbuffer(model_proto=model_proto))
+      self.assertEqual(
+          spm.ConvertToFlatbuffer(serialized_model_proto=proto),
+          spm.ConvertToFlatbuffer(serialized_model_proto=model_proto))
 
   def test_decode_invalid_ids(self):
     # kOutOfRange should map to IndexError
@@ -511,6 +575,36 @@ class TestSentencepieceProcessor(unittest.TestCase):
           [sp2.id_to_piece(i) for i in range(sp2.get_piece_size())],
       )
 
+  def test_train_iterable(self):
+    sentences = ['hello world', 'this is a test'] * 10
+
+    class Corpus:
+
+      def __iter__(self):
+        return iter(sentences)
+
+    def train(sentence_iterator):
+      model = io.BytesIO()
+      spm.SentencePieceTrainer.train(
+          sentence_iterator=sentence_iterator,
+          model_writer=model,
+          vocab_size=20,
+          hard_vocab_limit=False,
+      )
+      sp = spm.SentencePieceProcessor(model_proto=model.getvalue())
+      return [sp.id_to_piece(i) for i in range(sp.get_piece_size())]
+
+    expected = train(iter(sentences))
+    for iterable in (sentences, tuple(sentences), Corpus()):
+      with self.subTest(type=type(iterable).__name__):
+        self.assertEqual(expected, train(iterable))
+
+    # A single text is not a corpus: do not train on its characters.
+    for text in ('hello world', b'hello world'):
+      with self.subTest(type=type(text).__name__):
+        with self.assertRaisesRegex(TypeError, 'not a single str or bytes'):
+          train(text)
+
   def test_train_kwargs(self):
     with tempfile.TemporaryDirectory() as tmp_dir:
       model_prefix = os.path.join(tmp_dir, 'm')
@@ -551,6 +645,59 @@ class TestSentencepieceProcessor(unittest.TestCase):
       self.assertNotEqual(sp.piece_to_id('</s>'), sp.unk_id())
       self.assertEqual(sp.encode('<s> </s>', out_type=str),
                          ['▁', '<s>', '▁', '</s>'])
+
+  def test_train_arg_string_with_kwargs(self):
+    with self.assertRaisesRegex(ValueError, 'vocab_size, model_writer'):
+      spm.SentencePieceTrainer.train(
+          '--input=' + os.path.join(data_dir, 'botchan.txt'),
+          vocab_size=1000,
+          model_writer=io.BytesIO(),
+      )
+
+  def test_train_non_string_arg(self):
+    with self.assertRaisesRegex(TypeError, 'got dict'):
+      spm.SentencePieceTrainer.train({'input': 'botchan.txt'}, vocab_size=1000)
+
+  def test_train_logstream_with_replaced_stderr(self):
+    # Jupyter replaces sys.stderr with an object whose fileno() raises
+    # (Windows) or returns a copy of the original descriptor (Linux).
+    # Runs in a subprocess, since logstream redirects the whole process.
+    script = """
+import io, os, sys
+import sentencepiece as spm
+
+class ReplacedStderr(io.StringIO):
+  def fileno(self):
+    return os.dup(2) if sys.argv[1] == 'copy' else super().fileno()
+
+sys.stderr = ReplacedStderr()
+with open(sys.argv[3], 'w') as f:
+  spm.SentencePieceTrainer.train(
+      input=sys.argv[2],
+      model_writer=io.BytesIO(),
+      vocab_size=1000,
+      logstream=f,
+  )
+os.write(2, b'restored')
+"""
+    for fileno in ['raises', 'copy']:
+      with self.subTest(fileno=fileno), tempfile.TemporaryDirectory() as tmp_dir:
+        log_file = os.path.join(tmp_dir, 'train.log')
+        result = subprocess.run(
+            [
+                sys.executable,
+                '-c',
+                script,
+                fileno,
+                os.path.join(data_dir, 'botchan.txt'),
+                log_file,
+            ],
+            stderr=subprocess.PIPE,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b'restored')
+        with open(log_file, 'rb') as f:
+          self.assertIn(b'Starts training with', f.read())
 
   def test_serialized_proto(self):
     text = 'I saw a girl with a telescope.'
@@ -1839,6 +1986,17 @@ class TestSentencepieceProcessor(unittest.TestCase):
       self.assertEqual('BBB', sp.normalize('ABA'))
     finally:
       os.unlink(tsv_path)
+
+  def test_normalizer_path_like(self):
+    model_file = pathlib.Path(HERE) / 'botchan_en_unigram_1000.model'
+    sp = spm.SentencePieceNormalizer(model_file=model_file)
+    self.assertEqual('▁hello▁world', sp.normalize('  hello  world  '))
+
+    with tempfile.TemporaryDirectory() as tmp:
+      tsv_path = pathlib.Path(tmp) / 'rules.tsv'
+      tsv_path.write_text('0041\t0042\n')
+      sp = spm.SentencePieceNormalizer(rule_tsv=tsv_path)
+      self.assertEqual('▁BBB', sp.normalize('AAA'))
 
   def test_normalizer_model_proto(self):
     model_path = os.path.join(HERE, 'botchan_en_unigram_1000.model')

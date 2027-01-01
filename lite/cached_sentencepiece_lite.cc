@@ -29,9 +29,13 @@ namespace {
 constexpr uint64_t kGoldenRatio64 = 0x9e3779b97f4a7c15ULL;
 constexpr size_t kExpectedBytesPerToken = 2;
 
-inline uint64_t PointerSeed(const void* ptr) {
-  const uint64_t seed = reinterpret_cast<uintptr_t>(ptr) * kGoldenRatio64;
+inline uint64_t MixSeed(uint64_t value) {
+  const uint64_t seed = value * kGoldenRatio64;
   return (seed == 0) ? kGoldenRatio64 : seed;
+}
+
+inline uint64_t PointerSeed(const void* ptr) {
+  return MixSeed(reinterpret_cast<uintptr_t>(ptr));
 }
 
 inline uint64_t FastHash64(std::string_view str, uint64_t seed) {
@@ -87,7 +91,10 @@ StatusCode CachedSentencePieceLite::EncodeNormalized(
   ids->clear();
   if (normalized_text.empty()) return StatusCode::kOk;
 
-  const uint64_t effective_seed = cache.seed() ^ PointerSeed(&processor);
+  // Mix the unique processor instance ID into the seed to partition the hash
+  // key space per model instance when sharing a single thread_local TokenCache.
+  const uint64_t effective_seed =
+      cache.seed() ^ MixSeed(processor.instance_id());
 
   ids->reserve(normalized_text.size() / kExpectedBytesPerToken + 1);
   // Encode merges a run of unknown pieces into one unk_id, also across

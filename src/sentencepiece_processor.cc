@@ -425,9 +425,9 @@ absl::Status SentencePieceProcessor::SampleEncode(
 
 // Note: `nbest_size` is retained for API compatibility with upstream
 // SentencePieceProcessor. `SentencePieceLiteProcessor::SampleNormalized`
-// samples directly from the full lattice (Gumbel-Max DP for Unigram,
-// BPE-dropout for BPE), which is equivalent to exact full-lattice sampling
-// (`nbest_size = -1`).
+// samples directly from the full lattice (exact Backward-Filtering
+// Forward-Sampling for Unigram, BPE-dropout for BPE), which is equivalent to
+// exact full-lattice sampling (`nbest_size = -1`).
 absl::Status SentencePieceProcessor::SampleEncode(absl::string_view input,
                                                   int /*nbest_size*/,
                                                   float alpha,
@@ -662,8 +662,11 @@ absl::Status SentencePieceProcessor::NBestEncode(
   seen_ids.insert(first.ids);
   candidates.push_back(std::move(first));
 
-  // Subsequent candidates: deterministic Gumbel-Max sampling across a
-  // temperature schedule (`alpha` in [0.5, 4.0]) using a portable 64-bit LCG.
+  // Subsequent candidates: deterministic exact lattice sampling (`P(S)^alpha`)
+  // across an inverse-temperature schedule (`alpha` decreasing from 1.0 to
+  // 0.05) using a portable 64-bit LCG. Collect a small oversampled pool before
+  // sorting by exact score and truncating to `nbest_size`, so top-ranked
+  // alternatives are not displaced if a lower-ranked sample is drawn first.
   if (nbest_size > 1) {
     uint64_t rng_state = 0x9E3779B97F4A7C15ULL;
     auto uniform_sampler = [&rng_state]() -> float {
@@ -672,13 +675,16 @@ absl::Status SentencePieceProcessor::NBestEncode(
              (1.0f / 16777216.0f);
     };
 
+    const int target_candidates =
+        std::min(std::max(nbest_size * 2, 8), kMaxNBestSize);
     const int max_trials =
         std::min(std::max(nbest_size * 8, 64), kMaxNBestSize * 4);
     Candidate cand;
-    for (int trial = 0;
-         trial < max_trials && static_cast<int>(candidates.size()) < nbest_size;
+    for (int trial = 0; trial < max_trials &&
+                        static_cast<int>(candidates.size()) < target_candidates;
          ++trial) {
-      const float alpha = 0.5f + 3.5f * static_cast<float>(trial % 16) / 15.0f;
+      const float t = static_cast<float>(trial % 16) / 15.0f;
+      const float alpha = 1.0f / (1.0f + 19.0f * t);
       const auto code = lite_processor_->SampleNormalized(
           normalized, alpha, uniform_sampler, &cand.ids, &cand.pieces);
       ABSL_RETURN_IF_ERROR(
@@ -693,6 +699,9 @@ absl::Status SentencePieceProcessor::NBestEncode(
                      [](const Candidate& a, const Candidate& b) {
                        return a.score > b.score;
                      });
+    if (static_cast<int>(candidates.size()) > nbest_size) {
+      candidates.resize(nbest_size);
+    }
   }
 
   for (const auto& c : candidates) {
@@ -1218,11 +1227,18 @@ absl::Status SentencePieceProcessor::ApplyExtraOptions(
   for (const auto& extra_option : extra_options) {
     switch (extra_option) {
       case REVERSE:
+        // Avoid calling std::reverse on empty/single-element containers, which
+        // can trigger a null-pointer decrement miscompile in libc++
+        // std::__reverse_impl under instrumented Clang/AFL++ builds.
         if constexpr (std::is_same_v<T, SentencePieceText>) {
-          std::reverse(output->mutable_pieces()->begin(),
-                       output->mutable_pieces()->end());
+          if (output->pieces_size() > 1) {
+            std::reverse(output->mutable_pieces()->begin(),
+                         output->mutable_pieces()->end());
+          }
         } else {
-          std::reverse(output->begin(), output->end());
+          if (output->size() > 1) {
+            std::reverse(output->begin(), output->end());
+          }
         }
         break;
       case EOS:

@@ -17,10 +17,13 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -589,6 +592,77 @@ TEST(TrainerInterfaceTest, CharactersTest) {
     };
     EXPECT_EQ(run_with_threads(1), run_with_threads(8));
   }
+  {
+    const std::string tsv_input_file =
+        filesystem::JoinPath(::testing::TempDir(), "input.tsv");
+    {
+      auto output = filesystem::NewWritableFile(tsv_input_file);
+      output->WriteLine("a\t100000000");
+      output->WriteLine("b\t1");
+    }
+    TrainerSpec tsv_spec;
+    tsv_spec.add_input(tsv_input_file);
+    tsv_spec.set_input_format("tsv");
+    tsv_spec.set_model_prefix("model");
+    tsv_spec.set_character_coverage(1.0);
+    TrainerInterface trainer(tsv_spec, normalizer_spec);
+    ABSL_EXPECT_OK(trainer.LoadSentences());
+    // --character_coverage=1.0 keeps "b", however rare it is.
+    EXPECT_EQ(trainer.required_chars_, E({{ToChar32(WS), 100000001},
+                                          {ToChar32("a"), 100000000},
+                                          {ToChar32("b"), 1}}));
+  }
+}
+
+TEST(TrainerInterfaceTest, TsvFrequencyOverflowTest) {
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  const std::string input_file =
+      filesystem::JoinPath(::testing::TempDir(), "freq_overflow.tsv");
+
+  auto load = [&](const std::vector<std::pair<std::string, int64_t>>& rows,
+                  bool auto_character_coverage) {
+    {
+      auto output = filesystem::NewWritableFile(input_file);
+      for (const auto& [word, freq] : rows) {
+        output->WriteLine(absl::StrCat(word, "\t", freq));
+      }
+    }
+    TrainerSpec trainer_spec;
+    NormalizerSpec normalizer_spec;
+    trainer_spec.add_input(input_file);
+    trainer_spec.set_input_format("tsv");
+    trainer_spec.set_model_prefix("model");
+    trainer_spec.set_model_type(TrainerSpec::BPE);
+    trainer_spec.set_auto_character_coverage(auto_character_coverage);
+    trainer_spec.set_byte_fallback(auto_character_coverage);
+    normalizer_spec.set_add_dummy_prefix(false);
+    TrainerInterface trainer(trainer_spec, normalizer_spec);
+    return trainer.LoadSentences();
+  };
+
+  const auto is_too_large = ::testing::Property(
+      &absl::Status::message,
+      ::testing::HasSubstr("The sum of the frequencies is too large."));
+
+  for (const bool auto_character_coverage : {false, true}) {
+    // The total is exactly the maximum of int64.
+    ABSL_EXPECT_OK(load({{"a", kMax - 1}, {"b", 1}}, auto_character_coverage));
+
+    // The sum over the same word, or over different words, overflows.
+    EXPECT_THAT(load({{"a", kMax}, {"a", 1}}, auto_character_coverage),
+                is_too_large);
+    EXPECT_THAT(load({{"a", kMax}, {"b", 1}}, auto_character_coverage),
+                is_too_large);
+
+    // The frequency multiplied by the length of a single line overflows.
+    EXPECT_THAT(load({{"ab", kMax / 2 + 1}}, auto_character_coverage),
+                is_too_large);
+
+    // The sum wraps around to a positive value.
+    EXPECT_THAT(
+        load({{"a", kMax}, {"b", kMax}, {"c", 3}}, auto_character_coverage),
+        is_too_large);
+  }
 }
 
 TEST(TrainerInterfaceTest, MultiFileSentenceIteratorTest) {
@@ -644,7 +718,8 @@ TEST(TrainerInterfaceTest, MultiFileSentenceIteratorEmptyFileTest) {
     ABSL_EXPECT_OK(it.status());
   }
 
-  // Empty first file and empty trailing file should not yield phantom empty lines.
+  // Empty first file and empty trailing file should not yield phantom empty
+  // lines.
   {
     MultiFileSentenceIterator it({empty1, content, empty2});
     std::vector<std::string> results;

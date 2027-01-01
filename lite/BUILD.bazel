@@ -135,6 +135,17 @@ cc_test(
 )
 
 cc_test(
+    name = "sentencepiece_lite_standalone_test",
+    srcs = ["sentencepiece_lite_standalone_test.cc"],
+    deps = [
+        ":sentencepiece_lite_standalone",
+        "//third_party:darts_clone",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
     name = "cached_sentencepiece_lite_test",
     srcs = ["cached_sentencepiece_lite_test.cc"],
     data = ["//data:test_data"],
@@ -154,6 +165,7 @@ cc_test(
     deps = [
         ":sentencepiece_lite",
         ":sentencepiece_model_converters",
+        "//src:sentencepiece_cc_proto",
         "//src:sentencepiece_model_cc_proto",
         "//src:sentencepiece_processor",
         "@com_google_googletest//:gtest_main",
