@@ -100,6 +100,11 @@ int main(int argc, char* argv[]) {
   }
 
   output_file.write(fbs_bytes_or->data(), fbs_bytes_or->size());
+  output_file.close();
+  if (!output_file) {
+    std::cerr << "Failed to write output file: " << output_path << "\n";
+    return 1;
+  }
 
   std::cout << "Successfully converted " << model_path << " to " << output_path
             << "\n";
