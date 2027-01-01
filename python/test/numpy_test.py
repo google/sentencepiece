@@ -295,5 +295,68 @@ class TestNumpyIntegration(unittest.TestCase):
             with self.assertRaises(IndexError):
                 method(np.array([0, vocab_size], dtype=np.int32))
 
+    def test_decode_non_native_endian_numpy(self):
+        text = "Hello world! This is a test."
+        ids = self.sp.encode(text, return_type=int)
+        expected_pieces = self.sp.IdToPiece(ids)
+
+        for order in ("<", ">"):
+            for base in ("i2", "u2", "i4", "u4", "i8", "u8"):
+                dt = np.dtype(order + base)
+                arr = np.array(ids, dtype=dt)
+                self.assertEqual(self.sp.decode(arr), text)
+                self.assertEqual(self.sp.IdToPiece(arr), expected_pieces)
+
+                # Read-only array (guards the zero-copy i4 path)
+                ro = arr.copy()
+                ro.flags.writeable = False
+                self.assertEqual(self.sp.decode(ro), text)
+                self.assertEqual(self.sp.IdToPiece(ro), expected_pieces)
+
+                # Strided and reversed (negative-stride) slices
+                padded = np.zeros(len(ids) * 2, dtype=dt)
+                padded[::2] = arr
+                self.assertEqual(self.sp.decode(padded[::2]), text)
+                self.assertEqual(
+                    self.sp.decode(arr[::-1]), self.sp.decode(ids[::-1])
+                )
+
+                # Empty non-native-endian array
+                self.assertEqual(self.sp.decode(np.array([], dtype=dt)), "")
+
+                # memoryview over non-native-endian array (single and batch)
+                mv = memoryview(arr)
+                self.assertEqual(self.sp.decode(mv), text)
+                self.assertEqual(self.sp.decode([mv]), [text])
+                self.assertEqual(self.sp.IdToPiece(mv), expected_pieces)
+
+                # 2D batch
+                batch = np.array([ids, ids], dtype=dt)
+                self.assertEqual(self.sp.decode(batch), [text, text])
+
+            # Negative and out-of-range non-native-endian IDs (including values
+            # that would wrap mod 2^32 to valid IDs) still raise IndexError
+            for bad_dt in (order + "i2", order + "i4", order + "i8"):
+                with self.assertRaises(IndexError):
+                    self.sp.decode(np.array([-1], dtype=bad_dt))
+            for bad_dt in (order + "u4", order + "u8"):
+                with self.assertRaises(IndexError):
+                    self.sp.decode(
+                        np.array([self.sp.vocab_size()], dtype=bad_dt)
+                    )
+            with self.assertRaises(IndexError):
+                self.sp.decode(np.array([0x80000000], dtype=order + "u4"))
+            with self.assertRaises(IndexError):
+                self.sp.decode(np.array([1 << 32], dtype=order + "u8"))
+            with self.assertRaises(IndexError):
+                self.sp.decode(np.array([1 << 32], dtype=order + "i8"))
+            with self.assertRaises(IndexError):
+                self.sp.decode(np.array([-(1 << 32)], dtype=order + "i8"))
+
+        # Multi-field structured dtype must be rejected as non-scalar
+        struct_arr = np.array([(1, 2)], dtype=[("a", ">i2"), ("b", ">i2")])
+        with self.assertRaises(TypeError):
+            self.sp.decode(struct_arr)
+
 if __name__ == '__main__':
     unittest.main()

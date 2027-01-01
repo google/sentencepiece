@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -13,9 +14,11 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "absl/numeric/bits.h"
 #include "absl/status/status.h"
 #include "absl/synchronization/mutex.h"
 #include "filesystem.h"
@@ -372,20 +375,47 @@ class VectorBuffer {
   std::vector<int> vec_;
 };
 
+bool HasValidScalarPrefix(const std::string& format) {
+  if (format.size() == 1) return true;
+  if (format.size() != 2) return false;
+  const char p = format[0];
+  return p == '@' || p == '=' || p == '<' || p == '>' || p == '!';
+}
+
 bool IsSignedIntegerFormat(const std::string& format) {
-  if (format.empty()) return false;
-  char c = format.back();
+  if (!HasValidScalarPrefix(format)) return false;
+  const char c = format.back();
   return (c == 'b' || c == 'h' || c == 'i' || c == 'l' || c == 'q' || c == 'n');
 }
 
 bool IsUnsignedIntegerFormat(const std::string& format) {
-  if (format.empty()) return false;
-  char c = format.back();
+  if (!HasValidScalarPrefix(format)) return false;
+  const char c = format.back();
   return (c == 'B' || c == 'H' || c == 'I' || c == 'L' || c == 'Q' || c == 'N');
 }
 
 bool IsIntegerFormat(const std::string& format) {
   return IsSignedIntegerFormat(format) || IsUnsignedIntegerFormat(format);
+}
+
+bool NeedsByteSwap(const std::string& format) {
+  if (format.size() != 2) return false;
+  if (format[0] == '<') return std::endian::native == std::endian::big;
+  if (format[0] == '>' || format[0] == '!') {
+    return std::endian::native == std::endian::little;
+  }
+  return false;
+}
+
+template <typename T>
+T ReadIntegral(const char* p, bool swap) {
+  using U = std::make_unsigned_t<T>;
+  U raw = 0;
+  std::memcpy(&raw, p, sizeof(raw));
+  if constexpr (sizeof(U) > 1) {
+    if (swap) raw = absl::byteswap(raw);
+  }
+  return static_cast<T>(raw);
 }
 
 int ClampSignedToInt(int64_t v) {
@@ -428,10 +458,11 @@ IntSpanOrVector CastToIntSpanOrVector(const py::object& ids_obj) {
       const py::ssize_t stride =
           info.strides.empty() ? info.itemsize : info.strides[0];
       const bool is_unsigned = IsUnsignedIntegerFormat(info.format);
+      const bool needs_swap = info.itemsize > 1 && NeedsByteSwap(info.format);
 
-      // Zero-copy path: read-only, contiguous, signed 32-bit int
-      if (info.readonly && !is_unsigned && stride == info.itemsize &&
-          info.itemsize == 4 &&
+      // Zero-copy path: read-only, contiguous, native-endian signed 32-bit int
+      if (info.readonly && !is_unsigned && !needs_swap &&
+          stride == info.itemsize && info.itemsize == 4 &&
           reinterpret_cast<uintptr_t>(info.ptr) % alignof(int) == 0) {
         absl::Span<const int> span(static_cast<const int*>(info.ptr),
                                    info.shape[0]);
@@ -440,7 +471,8 @@ IntSpanOrVector CastToIntSpanOrVector(const py::object& ids_obj) {
 
       std::vector<int> ids(info.shape[0]);
       const char* base = static_cast<const char*>(info.ptr);
-      if (info.itemsize == 4 && !is_unsigned && stride == info.itemsize) {
+      if (info.itemsize == 4 && !is_unsigned && !needs_swap &&
+          stride == info.itemsize) {
         if (!ids.empty()) {
           std::memcpy(ids.data(), info.ptr, info.shape[0] * 4);
         }
@@ -450,37 +482,25 @@ IntSpanOrVector CastToIntSpanOrVector(const py::object& ids_obj) {
           if (is_unsigned) {
             uint64_t val = 0;
             if (info.itemsize == 1) {
-              uint8_t v;
-              std::memcpy(&v, p, sizeof(v));
-              val = v;
+              val = ReadIntegral<uint8_t>(p, false);
             } else if (info.itemsize == 2) {
-              uint16_t v;
-              std::memcpy(&v, p, sizeof(v));
-              val = v;
+              val = ReadIntegral<uint16_t>(p, needs_swap);
             } else if (info.itemsize == 4) {
-              uint32_t v;
-              std::memcpy(&v, p, sizeof(v));
-              val = v;
+              val = ReadIntegral<uint32_t>(p, needs_swap);
             } else {
-              std::memcpy(&val, p, sizeof(val));
+              val = ReadIntegral<uint64_t>(p, needs_swap);
             }
             ids[i] = ClampUnsignedToInt(val);
           } else {
             int64_t val = 0;
             if (info.itemsize == 1) {
-              int8_t v;
-              std::memcpy(&v, p, sizeof(v));
-              val = v;
+              val = ReadIntegral<int8_t>(p, false);
             } else if (info.itemsize == 2) {
-              int16_t v;
-              std::memcpy(&v, p, sizeof(v));
-              val = v;
+              val = ReadIntegral<int16_t>(p, needs_swap);
             } else if (info.itemsize == 4) {
-              int32_t v;
-              std::memcpy(&v, p, sizeof(v));
-              val = v;
+              val = ReadIntegral<int32_t>(p, needs_swap);
             } else {
-              std::memcpy(&val, p, sizeof(val));
+              val = ReadIntegral<int64_t>(p, needs_swap);
             }
             ids[i] = ClampSignedToInt(val);
           }

@@ -589,7 +589,7 @@ class SentencePieceProcessor:
         def _is_pieces(seq):
             if len(seq) == 0:
                 return False
-            if hasattr(seq, 'dtype'):  # NumPy array is never pieces
+            if hasattr(seq, 'dtype') or isinstance(seq, memoryview):
                 return False
             return isinstance(seq[0], (str, bytes))
 
