@@ -568,6 +568,31 @@ class TestSentencepieceProcessor(unittest.TestCase):
           [sp2.id_to_piece(i) for i in range(sp2.get_piece_size())],
       )
 
+  def test_train_falsey_model_writer(self):
+    class LenSink:
+
+      def __init__(self):
+        self.data = bytearray()
+
+      def __len__(self):
+        return len(self.data)
+
+      def write(self, data):
+        self.data.extend(data)
+        return len(data)
+
+    sink = LenSink()
+    spm.SentencePieceTrainer.train(
+        sentence_iterator=iter(['hello world', 'hello friend', 'goodbye'] * 10),
+        model_writer=sink,
+        vocab_size=20,
+        hard_vocab_limit=False,
+        num_threads=1,
+    )
+    self.assertGreater(len(sink), 0)
+    sp = spm.SentencePieceProcessor(model_proto=bytes(sink.data))
+    self.assertGreater(sp.get_piece_size(), 0)
+
   def test_train_iterable(self):
     sentences = ['hello world', 'this is a test'] * 10
 

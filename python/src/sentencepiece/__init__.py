@@ -801,7 +801,7 @@ class SentencePieceTrainer:
             allow_inconsistent_pretokenization=allow_inconsistent_pretokenization,
             return_model_proto=(model_writer is not None)
         )
-        if model_writer and res is not None:
+        if model_writer is not None and res is not None:
             model_writer.write(res)
             return None
         return None
