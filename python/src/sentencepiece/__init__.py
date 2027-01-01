@@ -209,7 +209,7 @@ class SentencePieceProcessor:
     def __init__(self,
                  model_file=None,
                  model_proto=None,
-                 out_type=None,
+                 return_type=None,
                  add_bos=False,
                  add_eos=False,
                  reverse=False,
@@ -218,7 +218,7 @@ class SentencePieceProcessor:
                  nbest_size=-1,
                  alpha=0.1,
                  num_threads=-1,
-                 return_type=None):
+                 out_type=None):
         self._processor = _sentencepiece.SentencePieceProcessor()
         
         # Resolve return_type / out_type
@@ -485,6 +485,7 @@ class SentencePieceProcessor:
 
     def ParallelEncode(self,
                        input,
+                       return_type=None,
                        add_bos=None,
                        add_eos=None,
                        reverse=None,
@@ -492,7 +493,6 @@ class SentencePieceProcessor:
                        chunk_len=None,
                        num_threads=None,
                        thread_pool=None,
-                       return_type=None,
                        out_type=None):
         return_type = self._resolve_return_type(return_type, out_type)
         if add_bos is None:
@@ -556,7 +556,7 @@ class SentencePieceProcessor:
     def ParallelEncodeAsProto(self, input, **kwargs):
         return self.ParallelEncode(input=input, return_type='proto', **kwargs)
 
-    def Decode(self, input, return_type=None, out_type=None, num_threads=None, thread_pool=None, return_bytes=None):
+    def Decode(self, input, return_type=None, num_threads=None, thread_pool=None, out_type=None, return_bytes=None):
         return_type = self._resolve_return_type(return_type, out_type, default=str)
         if return_bytes is not None and return_type != 'offset_mapping':
             raise ValueError("return_bytes is only supported when return_type='offset_mapping'")
