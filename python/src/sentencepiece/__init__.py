@@ -242,7 +242,7 @@ class SentencePieceProcessor:
         if return_type is None:
             return_type = default if default is not None else self._return_type
         if return_type == 'immutable_proto':
-            raise ValueError("immutable_proto is deprecated and no longer supported. Use return_type='proto' instead.")
+            raise ValueError("immutable_proto is deprecated and no longer supported. Use return_type='offset_mapping' for character offsets, or return_type='proto' for byte offsets.")
         valid_types = (int, str, bytes, 'proto', 'serialized_proto', 'numpy', 'offset_mapping')
         if return_type not in valid_types:
             raise ValueError("Invalid return_type: {}. Must be one of {}".format(return_type, valid_types))
