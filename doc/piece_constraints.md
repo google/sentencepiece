@@ -65,17 +65,18 @@ spm.SentencePieceTrainer.train(
     input='corpus.txt',
     model_prefix='m_pretok',
     vocab_size=8000,
-    pretokenizer=lambda text: text.split('▁')
+    pretokenizer=lambda text: re.findall(r'▁*[^▁]+|▁+', text)
 )
 ```
+
+A whitespace marker before a word stays with that word.
 
 #### Reassembly Check and `allow_inconsistent_pretokenization`
 
 By default, SentencePiece verifies `"".join(chunks) == normalized_input`. If characters are dropped or modified, training fails:
 
 ```
-RuntimeError: Pretokenized output mismatch: joined='hello', original='▁hello▁world'.
-Set allow_inconsistent_pretokenization=true in TrainerComponents to bypass.
+ValueError: INVALID_ARGUMENT: Pretokenized output mismatch at sample 0: joined='helloworld', original='▁hello▁world'. Set allow_inconsistent_pretokenization=true in TrainerComponents to bypass.
 ```
 
 To intentionally filter/modify text during pre-tokenization, set `allow_inconsistent_pretokenization=True` (at user's own risk).
@@ -89,27 +90,30 @@ import re
 
 # 1. Whitespace Splitter
 def whitespace_pretokenizer(text: str) -> list[str]:
-    return [c for c in re.split(r'(▁+|\s+)', text) if c]
+    return re.findall(r'[▁\s]*[^▁\s]+|[▁\s]+', text)
 
 # 2. Word & Punctuation Splitter
 PAT_WORD_PUNCT = re.compile(r'\w+|[^\w\s]|▁+|\s+')
 # Usage: pretokenizer=PAT_WORD_PUNCT.findall
 
 # 3. LLaMA / Qwen-style Contraction & Digit Splitter (Max 3 digits)
-PAT_LLAMA = re.compile(r"'[a-zA-Z]+|\w+|\d{1,3}|[^\w\s]|▁+|\s+")
+PAT_LLAMA = re.compile(r"'[a-zA-Z]+|\d{1,3}|[^\W\d]+|[^\w\s]|▁+|\s+")
 # Usage: pretokenizer=PAT_LLAMA.findall
 
-# 4. CamelCase Splitter (e.g. "CamelCase" -> ["Camel", "Case"])
-PAT_CAMEL = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+|[^\w\s]|▁+|\s+")
+# 4. CamelCase Splitter, splits before A-Z (e.g. "CamelCase" -> ["Camel", "Case"])
+PAT_CAMEL = re.compile(r"[A-Z]?[^\W\dA-Z]+|[A-Z]+(?![^\W\dA-Z])|\d+|[^\w\s]|▁+|\s+")
 # Usage: pretokenizer=PAT_CAMEL.findall
 
 # 5. CJK & Multilingual Script Splitter
-PAT_CJK = re.compile(r'[\u3040-\u30ff\u4e00-\u9faf]+|[a-zA-Z]+|\d+|[^\w\s]|▁+|\s+')
+PAT_CJK = re.compile(r'[\u3040-\u30ff\u4e00-\u9faf]+|[^\W\d\u3040-\u30ff\u4e00-\u9faf]+|\d+|[^\w\s]|▁+|\s+')
 # Usage: pretokenizer=PAT_CJK.findall
 
 # 6. Combined All-in-One Splitter (Contractions + CamelCase + Digits <=3 + CJK + Punctuation)
 PAT_COMBINED = re.compile(
-    r"'[a-zA-Z]+|[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[\u3040-\u30ff\u4e00-\u9faf]+|\d{1,3}|[^\w\s]|▁+|\s+"
+    r"'[a-zA-Z]+|[\u3040-\u30ff\u4e00-\u9faf]+|"
+    r"[A-Z]?[^\W\dA-Z\u3040-\u30ff\u4e00-\u9faf]+|"
+    r"[A-Z]+(?![^\W\dA-Z\u3040-\u30ff\u4e00-\u9faf])|"
+    r"\d{1,3}|[^\w\s]|▁+|\s+"
 )
 # Usage: pretokenizer=PAT_COMBINED.findall
 ```
@@ -157,7 +161,7 @@ import re
 import sentencepiece as spm
 
 # LLaMA / Qwen-style pre-tokenization regex pattern
-PAT_LLAMA = re.compile(r"'[a-zA-Z]+|\w+|\d{1,3}|[^\w\s]|▁+|\s+")
+PAT_LLAMA = re.compile(r"'[a-zA-Z]+|\d{1,3}|[^\W\d]+|[^\w\s]|▁+|\s+")
 
 spm.SentencePieceTrainer.train(
     input='corpus.txt',
