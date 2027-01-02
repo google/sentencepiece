@@ -1460,8 +1460,6 @@ namespace {
 struct MergeCandidate {
   int32_t int_score = 0;  // BPE rank score. large is better.
   int id = -1;            // vocabulary token ID of the merged piece, or -1.
-  // Cached Trie node position for the merged symbol piece.
-  uint32_t trie_node_pos = DoubleArray::View::kInvalidNodePos;
 
   bool valid() const { return id != -1; }
 };
@@ -1472,8 +1470,8 @@ struct Symbol {
   int next;             // next index of this symbol. -1 for EOS.
   int32_t id : 31;      // vocab id of this symbol.
   uint32_t freeze : 1;  // Use 32-bit integer type so MSVC packs with `id`.
-  // Cached Trie node position for `piece`, enabling direct 1-step Trie
-  // transitions from the left symbol's node when merging adjacent symbols.
+  // Trie node for `piece` + `next`'s piece during merging (`piece` alone
+  // beforehand), or kInvalidNodePos if no piece starts with it.
   uint32_t trie_node_pos = DoubleArray::View::kInvalidNodePos;
 };
 
@@ -1523,8 +1521,8 @@ class HeapAgenda {
     int right;          // right index of this pair
     unsigned int size;  // length of this piece
   };
-  static_assert(sizeof(SymbolPair) <= 24,
-                "SymbolPair size should not exceed 24 bytes without padding.");
+  static_assert(sizeof(SymbolPair) <= 20,
+                "SymbolPair size should not exceed 20 bytes without padding.");
 
   struct SymbolPairComparator {
     bool operator()(const SymbolPair& h1, const SymbolPair& h2) const {
@@ -1604,7 +1602,7 @@ void Model::EncodeBPE(std::string_view normalized, std::vector<int>* ids,
   StringScanner scanner(normalized);
   int index = 0;
   while (!scanner.empty()) {
-    Symbol s;
+    Symbol& s = symbols.emplace_back();
     size_t mblen = 0;
     int matched_id = -1;
     if (prefix_matcher_trie_.has_array()) {
@@ -1628,7 +1626,6 @@ void Model::EncodeBPE(std::string_view normalized, std::vector<int>* ids,
     scanner.Advance(mblen);
     s.next = scanner.empty() ? -1 : index + 1;
     ++index;
-    symbols.emplace_back(s);
   }
 
   if (symbols.empty()) {
@@ -1647,6 +1644,16 @@ void Model::EncodeBPE(std::string_view normalized, std::vector<int>* ids,
   Symbol* SPM_LITE_RESTRICT syms = symbols.data();
   const size_t num_symbols = symbols.size();
 
+  auto extend_node_to_pair = [&trie_view, syms](int left) {
+    Symbol& left_symbol = syms[left];
+    const int right = left_symbol.next;
+    left_symbol.trie_node_pos =
+        (right == -1 || syms[right].freeze)
+            ? DoubleArray::View::kInvalidNodePos
+            : trie_view.transition(left_symbol.trie_node_pos,
+                                   syms[right].piece);
+  };
+
   // Computes the merge candidate for (syms[left], syms[left].next).
   // `UNUSED` pieces may merge as intermediate states; their reverse rule is
   // recorded here (i.e. when the pair is queued, not when it is merged) to
@@ -1654,15 +1661,8 @@ void Model::EncodeBPE(std::string_view normalized, std::vector<int>* ids,
   auto make_candidate = [this, &trie_view, syms, &rev_merge,
                          has_unused](int left) SPM_LITE_ALWAYS_INLINE {
     MergeCandidate candidate;
-    const int right = syms[left].next;
-    if (right == -1) return candidate;
     const Symbol& left_symbol = syms[left];
-    const Symbol& right_symbol = syms[right];
-    if (left_symbol.freeze || right_symbol.freeze) return candidate;
-    const uint32_t node_pos =
-        trie_view.transition(left_symbol.trie_node_pos, right_symbol.piece);
-    if (node_pos == DoubleArray::View::kInvalidNodePos) return candidate;
-    const int id = trie_view.leaf_value(node_pos);
+    const int id = trie_view.leaf_value(left_symbol.trie_node_pos);
     if (id == -1 || (has_unused ? IsReservedId(id) : IsInvisible(id))) {
       return candidate;
     }
@@ -1673,12 +1673,11 @@ void Model::EncodeBPE(std::string_view normalized, std::vector<int>* ids,
       }
       const std::string_view piece(
           left_symbol.piece.data(),
-          left_symbol.piece.size() + right_symbol.piece.size());
+          left_symbol.piece.size() + syms[left_symbol.next].piece.size());
       (*rev_merge)[piece] = left_symbol.piece.size();
     }
     candidate.id = id;
     candidate.int_score = GetIntScore(id);
-    candidate.trie_node_pos = node_pos;
     return candidate;
   };
 
@@ -1687,6 +1686,7 @@ void Model::EncodeBPE(std::string_view normalized, std::vector<int>* ids,
   // position) until no mergeable pair remains.
   auto run_merges = [&](auto& agenda) {
     for (size_t left = 0; left + 1 < num_symbols; ++left) {
+      extend_node_to_pair(left);
       agenda.Update(left, make_candidate(left));
     }
 
@@ -1705,7 +1705,7 @@ void Model::EncodeBPE(std::string_view normalized, std::vector<int>* ids,
           left_symbol.piece.data(),
           left_symbol.piece.size() + right_symbol.piece.size());
       left_symbol.id = candidate.id;
-      left_symbol.trie_node_pos = candidate.trie_node_pos;
+      const std::string_view right_piece = right_symbol.piece;
       right_symbol.piece = std::string_view();
 
       left_symbol.next = right_symbol.next;
@@ -1714,9 +1714,14 @@ void Model::EncodeBPE(std::string_view normalized, std::vector<int>* ids,
       }
 
       // Only the merged symbol and its left neighbor have new right-hand pairs.
-      if (left_symbol.prev != -1) {
-        agenda.Update(left_symbol.prev, make_candidate(left_symbol.prev));
+      if (const int prev = left_symbol.prev;
+          prev != -1 &&
+          syms[prev].trie_node_pos != DoubleArray::View::kInvalidNodePos) {
+        syms[prev].trie_node_pos =
+            trie_view.transition(syms[prev].trie_node_pos, right_piece);
+        agenda.Update(prev, make_candidate(prev));
       }
+      extend_node_to_pair(left);
       agenda.Update(left, make_candidate(left));
     }
   };
