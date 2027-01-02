@@ -679,7 +679,7 @@ The previous parameter `out_type` has been renamed to **`return_type`** to bette
 ### 3. Removal of `immutable_proto`
 The custom C++ wrapper classes (`ImmutableSentencePieceText`, `ImmutableNBestSentencePieceText`) have been **removed**. 
 *   Using `return_type='immutable_proto'` (or `out_type='immutable_proto'`) or helper methods like `EncodeAsImmutableProto` will now raise a `ValueError`.
-*   Use `return_type='proto'` or `EncodeAsProto` instead.
+*   Use `return_type='offset_mapping'` when you need the old character offsets. `return_type='proto'` and `EncodeAsProto` report byte offsets.
 
 ### 4. New Classmethod Factories
 To align with pythonic best practices and avoid overloaded constructor argument logic, `SentencePieceProcessor` now exposes clean classmethod factories to initialize processors:
