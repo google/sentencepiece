@@ -312,7 +312,7 @@ Below is a side-by-side comparison of common tasks across the three libraries.
     import re
     import sentencepiece as spm
 
-    pat = re.compile(r"'[a-zA-Z]+|[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d{1,3}|[^\w\s]|▁+|\s+")
+    pat = re.compile(r"'[a-zA-Z]+|[A-Z]?[^\W\dA-Z]+|[A-Z]+(?![^\W\dA-Z])|\d{1,3}|[^\w\s]|▁+|\s+")
     spm.SentencePieceTrainer.train(
         input="corpus.txt",
         model_prefix="m",
