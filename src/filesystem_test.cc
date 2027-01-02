@@ -47,6 +47,19 @@ TEST(FilesystemTest, FilesystemTest) {
   }
 }
 
+TEST(FilesystemTest, CloseTest) {
+  const std::string filename =
+      JoinPath(::testing::TempDir(), "close_test_file");
+  auto output = NewWritableFile(filename);
+  EXPECT_TRUE(output->WriteLine("test"));
+  EXPECT_TRUE(output->Close());
+
+  // The data is in the file before `output` is destroyed.
+  std::string line;
+  EXPECT_TRUE(NewReadableFile(filename)->ReadLine(&line));
+  EXPECT_EQ("test", line);
+}
+
 TEST(FilesystemTest, FilesystemInvalidFileTest) {
   auto input = NewReadableFile("__UNKNOWN__FILE__");
   EXPECT_FALSE(input->status().ok());

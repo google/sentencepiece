@@ -119,6 +119,15 @@ class PosixWritableFile : public WritableFile {
     return Write(text) && Write("\n");
   }
 
+  bool Close() override {
+    if (file_.is_open()) {
+      file_.close();
+    } else {
+      os_->flush();
+    }
+    return os_->good();
+  }
+
  private:
   absl::Status status_;
   std::ofstream file_;

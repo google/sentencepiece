@@ -27,6 +27,12 @@
 #include "sentencepiece_model.pb.h"
 #include "util.h"
 
+#ifndef _WIN32
+#include <sys/resource.h>
+
+#include <csignal>
+#endif
+
 namespace sentencepiece {
 namespace {
 
@@ -753,5 +759,45 @@ TEST(SentencePieceTrainerTest, TsvInputWithBlankLineTest) {
                    " --model_prefix=", model,
                    " --vocab_size=30 --hard_vocab_limit=false")));
 }
+
+#ifndef _WIN32
+TEST(SentencePieceTrainerTest, TruncatedModelFileTest) {
+  const std::string tsv_file =
+      filesystem::JoinPath(::testing::TempDir(), "truncated_model.tsv");
+  const std::string model =
+      filesystem::JoinPath(::testing::TempDir(), "m_truncated_model_test");
+
+  {
+    auto out = filesystem::NewWritableFile(tsv_file);
+    ASSERT_TRUE(out);
+    out->WriteLine("hello\t10");
+    out->WriteLine("world\t5");
+  }
+
+  const std::string args = absl::StrCat(
+      "--input=", tsv_file, " --input_format=tsv", " --model_prefix=", model,
+      " --normalization_rule_name=identity",
+      " --vocab_size=30 --hard_vocab_limit=false");
+  ABSL_ASSERT_OK(SentencePieceTrainer::Train(args));
+
+  std::string serialized;
+  ASSERT_TRUE(filesystem::NewReadableFile(model + ".model", true)
+                  ->ReadAll(&serialized));
+  ASSERT_FALSE(serialized.empty());
+
+  // The last byte of the model does not fit, as if the disk were full.
+  struct rlimit old_limit;
+  ASSERT_EQ(0, getrlimit(RLIMIT_FSIZE, &old_limit));
+  auto old_handler = std::signal(SIGXFSZ, SIG_IGN);
+  struct rlimit limit = old_limit;
+  limit.rlim_cur = serialized.size() - 1;
+  ASSERT_EQ(0, setrlimit(RLIMIT_FSIZE, &limit));
+  const auto status = SentencePieceTrainer::Train(args);
+  ASSERT_EQ(0, setrlimit(RLIMIT_FSIZE, &old_limit));
+  std::signal(SIGXFSZ, old_handler);
+
+  EXPECT_FALSE(status.ok());
+}
+#endif
 }  // namespace
 }  // namespace sentencepiece

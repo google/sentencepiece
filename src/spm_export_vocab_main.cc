@@ -56,5 +56,7 @@ int main(int argc, char* argv[]) {
                << absl::GetFlag(FLAGS_output_format);
   }
 
+  QCHECK(output->Close()) << "Failed to write the output.";
+
   return 0;
 }

@@ -183,5 +183,10 @@ int main(int argc, char* argv[]) {
     }
   }
 
+  if (!output_stream->flush()) {
+    std::cerr << "Failed to write the output.\n";
+    return 1;
+  }
+
   return 0;
 }

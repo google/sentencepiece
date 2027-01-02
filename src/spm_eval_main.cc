@@ -146,5 +146,10 @@ int main(int argc, char* argv[]) {
             << absl::StrFormat("%.6f", empirical_byte_w_ppl) << "\n";
   std::cout << "=======================================================\n";
 
+  if (!std::cout.flush()) {
+    std::cerr << "Failed to write the output.\n";
+    return 1;
+  }
+
   return 0;
 }

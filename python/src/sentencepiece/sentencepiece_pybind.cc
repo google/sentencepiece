@@ -641,7 +641,7 @@ absl::Status ConvertModelProtoToFlatbuffer(
   if (!output_file.empty()) {
     auto output = sentencepiece::filesystem::NewWritableFile(output_file, true);
     if (!output->status().ok()) return output->status();
-    if (!output->Write(*fb_or)) {
+    if (!output->Write(*fb_or) || !output->Close()) {
       return absl::InternalError("Failed to write FlatBuffer model to " +
                                  output_file);
     }

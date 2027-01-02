@@ -111,6 +111,7 @@ int main(int argc, char* argv[]) {
         output->WriteLine(normalizer.Normalize(line));
       }
     }
+    QCHECK(output->Close()) << "Failed to write the output.";
   }
 
   return 0;

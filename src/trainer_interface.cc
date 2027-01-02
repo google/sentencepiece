@@ -776,7 +776,8 @@ absl::Status TrainerInterface::SaveModel(absl::string_view filename) const {
 
   auto output = filesystem::NewWritableFile(filename.data(), true);
   ABSL_RETURN_IF_ERROR(output->status());
-  output->Write(model_proto.SerializeAsString());
+  RET_CHECK(output->Write(model_proto.SerializeAsString()));
+  RET_CHECK(output->Close());
   return absl::OkStatus();
 }
 
@@ -805,6 +806,7 @@ absl::Status TrainerInterface::SaveVocab(absl::string_view filename) const {
       RET_CHECK(output->WriteLine(piece.piece()));
     }
   }
+  RET_CHECK(output->Close());
 
   return absl::OkStatus();
 }

@@ -747,8 +747,9 @@ absl::Status Builder::SaveCharsMap(absl::string_view filename,
     line = absl::StrReplaceAll(
         line,
         {{"\b", " "}, {"\v", " "}, {"\f", " "}, {"\n", " "}, {"\r", " "}});
-    output->WriteLine(line);
+    RET_CHECK(output->WriteLine(line));
   }
+  RET_CHECK(output->Close());
 
   return absl::OkStatus();
 }

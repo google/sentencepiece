@@ -106,5 +106,7 @@ int main(int argc, char* argv[]) {
     }
   }
 
+  QCHECK(output->Close()) << "Failed to write the output.";
+
   return 0;
 }

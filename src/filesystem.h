@@ -57,6 +57,11 @@ class WritableFile {
   virtual absl::Status status() const = 0;
   virtual bool Write(absl::string_view text) = 0;
   virtual bool WriteLine(absl::string_view text) = 0;
+
+  // Flushes the buffered data and closes the file. Standard output is flushed
+  // but not closed. Returns false if this or any previous write failed, e.g.,
+  // because the disk is full.
+  virtual bool Close() = 0;
 };
 
 std::unique_ptr<ReadableFile> NewReadableFile(absl::string_view filename,

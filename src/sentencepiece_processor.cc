@@ -1565,6 +1565,7 @@ absl::Status SaveModelProto(absl::string_view filename,
   auto output = filesystem::NewWritableFile(filename, true);
   ABSL_RETURN_IF_ERROR(output->status());
   RET_CHECK(output->Write(model_proto.SerializeAsString()));
+  RET_CHECK(output->Close());
 
   return absl::OkStatus();
 }
