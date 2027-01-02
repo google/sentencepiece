@@ -300,6 +300,19 @@ class PyListStringViewVector {
   absl::string_view operator[](size_t i) const { return views_[i]; }
 
  private:
+  // Adds one element and keeps the storage behind its view alive. pybind11 also
+  // casts a bytearray to std::string_view, but a reference does not keep its
+  // storage in place: it can be resized or cleared while the views are in use,
+  // e.g. by another thread once the GIL is released. Copy it to bytes first.
+  void Add(py::object obj) {
+    if (PyByteArray_Check(obj.ptr())) {
+      obj = py::reinterpret_steal<py::object>(PyBytes_FromObject(obj.ptr()));
+      if (!obj) throw py::error_already_set();
+    }
+    views_.push_back(obj.cast<std::string_view>());
+    keep_alive_.push_back(std::move(obj));
+  }
+
   template <typename FastSeq>
   void Init(const FastSeq& ins) {
     const size_t n = ins.size();
@@ -309,8 +322,7 @@ class PyListStringViewVector {
       try {
         py::object obj = py::reinterpret_borrow<py::object>(ins[i]);
         if (i == 0) is_bytes_ = py::isinstance<py::bytes>(obj);
-        views_.push_back(obj.cast<std::string_view>());
-        keep_alive_.push_back(std::move(obj));
+        Add(std::move(obj));
       } catch (const py::cast_error&) {
         throw py::type_error("List elements must be str or bytes");
       }
@@ -325,8 +337,7 @@ class PyListStringViewVector {
       try {
         py::object obj = ins[i];
         if (i == 0) is_bytes_ = py::isinstance<py::bytes>(obj);
-        views_.push_back(obj.cast<std::string_view>());
-        keep_alive_.push_back(std::move(obj));
+        Add(std::move(obj));
       } catch (const py::cast_error&) {
         throw py::type_error("List elements must be str or bytes");
       }
