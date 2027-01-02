@@ -527,6 +527,24 @@ TEST(SentencePieceTrainerTest, NormalizerConflictTest) {
   ABSL_EXPECT_OK(train_with_kwargs("character_coverage", "0.99"));
 }
 
+TEST(SentencePieceTrainerTest, SerializedNormalizerFromRuleTSVTest) {
+  SentencePieceNormalizer normalizer;
+  ABSL_EXPECT_OK(normalizer.LoadFromRuleTSV(
+      filesystem::JoinPath(::testing::SrcDir(), "nfkc_cf.tsv")));
+
+  const std::unordered_map<std::string, std::string> kwargs = {
+      {"_serialized_normalizer_spec", normalizer.serialized_normalizer_spec()}};
+  TrainerSpec trainer_spec;
+  NormalizerSpec normalizer_spec;
+  NormalizerSpec denormalizer_spec;
+  ABSL_EXPECT_OK(SentencePieceTrainer::MergeSpecsFromArgs(
+      kwargs, &trainer_spec, &normalizer_spec, &denormalizer_spec));
+  ABSL_EXPECT_OK(
+      SentencePieceTrainer::PopulateNormalizerSpec(&normalizer_spec));
+  EXPECT_EQ(normalizer_spec.precompiled_charsmap(),
+            normalizer.mutable_normalizer_spec()->precompiled_charsmap());
+}
+
 TEST(SentencePieceTrainerTest, TrainWithTrainerComponentsTest) {
   const std::string input =
       filesystem::JoinPath(::testing::SrcDir(), kTestData);
