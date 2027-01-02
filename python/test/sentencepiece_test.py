@@ -1689,6 +1689,16 @@ os.write(2, b'restored')
       )
       self.assertEqual('▁bar▁orange', sp_norm.Normalize('foo apple'))
 
+      # Test conflict error
+      with self.assertRaises(ValueError):
+        spm.SentencePieceTrainer.Train(
+            input=os.path.join(data_dir, 'botchan.txt'),
+            model_prefix=os.path.join(tmp_dir, 'm_override'),
+            vocab_size=100,
+            normalizer=normalizer,
+            add_dummy_prefix=True,
+        )
+
   def test_trainer_with_rule_tsv_normalizer(self):
     with tempfile.TemporaryDirectory() as tmp_dir:
       tsv_path = os.path.join(tmp_dir, 'rules.tsv')
@@ -1714,16 +1724,6 @@ os.write(2, b'restored')
       for name, normalizer in [('m1', from_tsv), ('m2', from_model)]:
         sp_norm = train(name, normalizer=normalizer)
         self.assertEqual('▁bar', sp_norm.Normalize('foo'))
-
-      # Test conflict error
-      with self.assertRaises(ValueError):
-        spm.SentencePieceTrainer.Train(
-            input=os.path.join(data_dir, 'botchan.txt'),
-            model_prefix=os.path.join(tmp_dir, 'm_override'),
-            vocab_size=100,
-            normalizer=normalizer,
-            add_dummy_prefix=True,
-        )
 
   def test_offset_mapping_empty_batch(self):
     sp = self.sp_
